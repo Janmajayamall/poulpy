@@ -11,11 +11,14 @@
 
 pub mod automorphism;
 pub mod ci_conversion;
+pub mod ci_weighted;
 pub mod conversion;
 pub mod decompression;
 pub mod decryption;
+pub mod direct_linear;
 pub mod encryption;
 pub mod external_product;
+pub mod keyswitch_batch;
 pub mod keyswitching;
 pub mod linear_transformation;
 pub mod noise;

@@ -2,10 +2,16 @@
 
 use anyhow::Result;
 use poulpy_core::{
-    GLWEDiagonalProd,
-    layouts::{Base2K, GLWEToBackendRef, LinearTransformation, LinearTransformationPlan},
+    GLWEDiagonalProd, GLWEDirectLinear,
+    layouts::{
+        Base2K, GLWEDirectLinearDiagonalsPrepared, GLWEToBackendRef, LinearTransformation, LinearTransformationPlan, galois_at,
+    },
 };
-use poulpy_hal::layouts::{Backend, ConjugateInvariant, Module, ScratchArena};
+use poulpy_hal::{
+    AlignedBuf, alloc_aligned,
+    api::{ReimFFT, ReimIFFT, ReimM},
+    layouts::{Backend, ConjugateInvariant, DataView, MatZnx, Module, ScratchArena, Standard as HalStandard, ZnxViewMut},
+};
 
 use crate::{
     CKKSCtBounds, SlotLayout,
@@ -14,10 +20,13 @@ use crate::{
         CKKSRightOperandPreparedFactory,
     },
     layouts::{
-        CKKSDFTFactors, CKKSPlaintextOwned, CKKSRightOperandPrepared, DFTMatrix, DFTMatrixPrepared, DFTPlan, Decode, Encode,
-        EvalMod, EvalModPlan, ModRaiseFirstFactor, ModRaisePrepared, Split, Standard, eval_mod::ckks_eval_mod_compile,
-        mod_raise::first_factor_prepare,
+        CKKSDFTFactors, CKKSPlaintextOwned, CKKSRightOperandPrepared, DFTMatrix, DFTMatrixFactors, DFTMatrixPrepared, DFTPlan,
+        Decode, Encode, EvalMod, EvalModPlan, GroupedPublicFftPlan, ModRaiseFirstFactor, ModRaisePrepared, Split, Standard,
+        dft_matrices::ckks_dft_matrices_gen, eval_mod::ckks_eval_mod_compile, mod_raise::first_factor_prepare,
     },
+    numerics::CKKSFloat,
+    oep::{CKKSEncodingImpl, with_encoding_plans},
+    reference::encoding::EncodingPermutation,
 };
 
 use super::{
@@ -53,7 +62,12 @@ pub struct BootstrappingContextPrepared<BE: Backend, F> {
 
     /// Prepared SlotsToCoeffs matrix (homomorphic decoding). S2C-first plans
     /// cancel the initial real/imaginary split and normalize functional messages.
+    /// Empty factor list when [`BootstrappingPlan::s2c_direct`] is enabled.
     slots_to_coeffs: DFTMatrixPrepared<BE, Decode, Split>,
+
+    /// Prepared public integer diagonals for direct SlotsToCoeffs stages
+    /// (empty unless [`BootstrappingPlan::s2c_direct`] is enabled).
+    direct_s2c_diagonals: Vec<GLWEDirectLinearDiagonalsPrepared<BE::OwnedBuf, BE>>,
 
     /// EvalMod's encoding when it runs on the standard ring.
     eval_mod: Option<EvalMod<F, CKKSPlaintextOwned<BE>>>,
@@ -162,6 +176,22 @@ impl<BE: Backend, F> BootstrappingContextPrepared<BE, F> {
         &self.slots_to_coeffs
     }
 
+    /// Prepared public integer diagonals for direct SlotsToCoeffs stages
+    /// (empty unless [`BootstrappingPlan::s2c_direct`] is enabled).
+    pub fn direct_s2c_diagonals(&self) -> &[GLWEDirectLinearDiagonalsPrepared<BE::OwnedBuf, BE>] {
+        &self.direct_s2c_diagonals
+    }
+
+    /// Whether SlotsToCoeffs uses direct weighted-key linear stages.
+    pub fn s2c_direct(&self) -> bool {
+        self.plan.s2c_direct()
+    }
+
+    /// Pre-S2C power-of-two input amplification exponent (`0` by default).
+    pub fn input_log_amplify(&self) -> usize {
+        self.plan.input_log_amplify()
+    }
+
     /// Encoded, backend-resident EvalMod circuit, when EvalMod runs on the
     /// standard ring, with masked constants on a replicated plan; [`Self::eval_mod_ci`] holds it on the
     /// conjugate-invariant ring.
@@ -200,12 +230,116 @@ impl<BE: Backend, F> BootstrappingContextPrepared<BE, F> {
 pub struct BootstrappingContext<BE: Backend, F> {
     plan: BootstrappingPlan,
     log_n: usize,
+    base2k: Base2K,
     coeffs_to_slots: DFTMatrix<BE, Encode, Split>,
     coeffs_to_slots_first_factor: Option<ModRaiseFirstFactor<CKKSPlaintextOwned<BE>>>,
     coeffs_to_slots_bypass: Option<DFTMatrix<BE, Encode, Split>>,
     slots_to_coeffs: DFTMatrix<BE, Decode, Split>,
+    direct_s2c_diagonals: Vec<(Vec<i64>, MatZnx<AlignedBuf, i64, HalStandard>)>,
     eval_mod: Option<EvalMod<F, CKKSPlaintextOwned<BE>>>,
     eval_mod_ci: Option<EvalModCI<BE, F>>,
+}
+
+/// Wrapper implementing HAL `ReimFFT` / `ReimIFFT` over a backend's cached `CKKSEncodingImpl<f64>` plans.
+struct CachedEncodingFft<'a, BE: CKKSEncodingImpl<f64, HalStandard>> {
+    module: &'a Module<BE>,
+    plans: &'a BE::Plans,
+    m: usize,
+}
+
+impl<BE: CKKSEncodingImpl<f64, HalStandard>> ReimM for CachedEncodingFft<'_, BE> {
+    fn m(&self) -> usize {
+        self.m
+    }
+}
+
+impl<BE: CKKSEncodingImpl<f64, HalStandard>> ReimFFT<f64> for CachedEncodingFft<'_, BE> {
+    fn reim_fft(&self, data: &mut [f64]) {
+        BE::ckks_encoding_reim_fft_host_with_plan(self.module, self.plans, data)
+            .expect("cached encoding ReimFFT failed for valid period");
+    }
+}
+
+impl<BE: CKKSEncodingImpl<f64, HalStandard>> ReimIFFT<f64> for CachedEncodingFft<'_, BE> {
+    fn reim_ifft(&self, data: &mut [f64]) {
+        BE::ckks_encoding_reim_ifft_host_with_plan(self.module, self.plans, data)
+            .expect("cached encoding ReimIFFT failed for valid period");
+    }
+}
+
+/// Un-prerotated integer diagonals and their Galois elements for one direct S2C stage.
+pub(crate) type DirectS2CDiagonalStage = (Vec<i64>, MatZnx<AlignedBuf, i64, HalStandard>);
+
+/// Generates un-prerotated integer diagonals `D_r` (quantized at `s2c.coeffs_meta().log_delta()`
+/// and embedded into degree `N = 2^log_n`) for every stage of a direct SlotsToCoeffs plan.
+///
+/// Shared by both [`BootstrappingPlan::generate_keys`] and [`BootstrappingContextPrepared::compile_unprepared`]
+/// so the secret-key rows (`D_r * phi_{p_r}(s)`) and public body diagonals (`D_r`) are guaranteed
+/// bit-identical across every backend and scalar type.
+pub(crate) fn build_direct_s2c_diagonals<BE: CKKSEncodingImpl<f64, HalStandard>>(
+    module: &Module<BE>,
+    log_n: usize,
+    s2c: &DFTPlan,
+) -> Result<Vec<DirectS2CDiagonalStage>> {
+    let n = 1usize << log_n;
+    let order = 2 * n as i64;
+    let log_delta = s2c.coeffs_meta().log_delta();
+    let factors = ckks_dft_matrices_gen::<f64>(s2c, log_n);
+    let mut out = Vec::with_capacity(factors.len());
+
+    with_encoding_plans::<BE, f64, HalStandard, _>(module, |plans| {
+        for cd in &factors {
+            let raw_galois = cd.galois();
+            let galois_elements: Vec<i64> = raw_galois.iter().map(|&g| galois_at(g, order)).collect();
+            let num_rows = galois_elements.len();
+            let bytes = MatZnx::<AlignedBuf, i64, HalStandard>::bytes_of(n, num_rows, 1, 1, 1);
+            let mut mat = MatZnx::<AlignedBuf, i64, HalStandard>::from_data(alloc_aligned(bytes), n, num_rows, 1, 1, 1);
+            let mut perm_cache: Option<(usize, EncodingPermutation)> = None;
+
+            for (row, &g) in raw_galois.iter().enumerate() {
+                let period = cd.diagonal_period(g).expect("indexed diagonal present");
+                let perm = match &perm_cache {
+                    Some((cached, p)) if *cached == period => p,
+                    _ => {
+                        let p = EncodingPermutation::new(period).map_err(crate::CKKSError::from)?;
+                        perm_cache = Some((period, p));
+                        &perm_cache.as_ref().unwrap().1
+                    }
+                };
+                let mut buf = vec![0.0f64; 2 * period];
+                if let Some(re) = cd.re.get(g) {
+                    for j in 0..period {
+                        buf[j] = re[j % re.len()];
+                    }
+                }
+                if let Some(im) = cd.im.get(g) {
+                    for j in 0..period {
+                        buf[period + j] = im[j % im.len()];
+                    }
+                }
+                let fft = CachedEncodingFft {
+                    module,
+                    plans,
+                    m: period,
+                };
+                perm.slots_to_coeffs_assign(&fft, &mut buf).map_err(crate::CKKSError::from)?;
+                let stride = n / (2 * period);
+                let mut row_view = mat.at_mut(row, 0);
+                let dst = row_view.at_mut(0, 0);
+                for (j, &c) in buf.iter().enumerate() {
+                    let q = c.ckks_quantize_i64(log_delta).ok_or_else(|| {
+                        crate::CKKSError::Internal(anyhow::anyhow!(
+                            "direct S2C diagonal coefficient not representable in i64 at scale 2^{log_delta}"
+                        ))
+                    })?;
+                    dst[j * stride] = q;
+                }
+            }
+            out.push((galois_elements, mat));
+        }
+        Ok(())
+    })?;
+    Ok(out)
 }
 
 /// The former name of [`BootstrappingContext`].
@@ -214,15 +348,21 @@ pub type BootstrappingContextUnprepared<BE, F> = BootstrappingContext<BE, F>;
 
 impl<BE: Backend, F> BootstrappingContext<BE, F> {
     /// Scratch required by [`Self::prepare`]: the largest selected preparation
-    /// budget among the matrices and the first factor on the raise.
+    /// budget among the matrices, the direct S2C diagonals, and the first factor on the raise.
     pub fn prepare_tmp_bytes(&self, module: &Module<BE>) -> usize
     where
-        Module<BE>: CKKSDFTOps<BE> + CKKSDFTMatrixPreparedFactory<BE> + CKKSRightOperandPreparedFactory<BE>,
+        Module<BE>:
+            CKKSDFTOps<BE> + CKKSDFTMatrixPreparedFactory<BE> + CKKSRightOperandPreparedFactory<BE> + GLWEDirectLinear<BE>,
         CKKSPlaintextOwned<BE>: CKKSCtBounds,
     {
         let mut bytes = module
             .ckks_dft_matrix_prepare_tmp_bytes(&self.coeffs_to_slots)
             .max(module.ckks_dft_matrix_prepare_tmp_bytes(&self.slots_to_coeffs));
+        let n = 1usize << self.log_n;
+        for (galois, _) in &self.direct_s2c_diagonals {
+            let upload = BE::scratch_aligned(BE::mat_znx_bytes_of(n, galois.len(), 1, 1, 1));
+            bytes = bytes.max(upload + module.glwe_direct_linear_diagonals_prepare_tmp_bytes(n, galois.len()));
+        }
         if let Some(bypass) = &self.coeffs_to_slots_bypass {
             bytes = bytes.max(module.ckks_dft_matrix_prepare_tmp_bytes(bypass));
         }
@@ -247,16 +387,19 @@ impl<BE: Backend, F> BootstrappingContext<BE, F> {
     /// As [`CKKSDFTMatrixPreparedFactory::ckks_dft_matrix_prepare`].
     pub fn prepare(self, module: &Module<BE>, scratch: &mut ScratchArena<'_, BE>) -> Result<BootstrappingContextPrepared<BE, F>>
     where
-        Module<BE>: CKKSDFTOps<BE> + CKKSDFTMatrixPreparedFactory<BE> + CKKSRightOperandPreparedFactory<BE>,
+        Module<BE>:
+            CKKSDFTOps<BE> + CKKSDFTMatrixPreparedFactory<BE> + CKKSRightOperandPreparedFactory<BE> + GLWEDirectLinear<BE>,
         CKKSPlaintextOwned<BE>: GLWEToBackendRef<BE> + CKKSCtBounds + GLWEDiagonalProd<BE>,
     {
         let Self {
             plan,
             log_n,
+            base2k,
             coeffs_to_slots,
             coeffs_to_slots_first_factor,
             coeffs_to_slots_bypass,
             slots_to_coeffs,
+            direct_s2c_diagonals,
             eval_mod,
             eval_mod_ci,
         } = self;
@@ -264,10 +407,33 @@ impl<BE: Backend, F> BootstrappingContext<BE, F> {
             let unprepared = coeffs_to_slots;
             module.ckks_dft_matrix_prepare_alloc(&unprepared, scratch)?
         };
-        let slots_to_coeffs = {
+        let slots_to_coeffs = if slots_to_coeffs.factor_operands().is_empty() {
+            DFTMatrix::from_factors(DFTMatrixFactors::new(slots_to_coeffs.inner.plan, Vec::new()))
+        } else {
             let unprepared = slots_to_coeffs;
             module.ckks_dft_matrix_prepare_alloc(&unprepared, scratch)?
         };
+        let n = 1usize << log_n;
+        let mut prepared_direct_s2c = Vec::with_capacity(direct_s2c_diagonals.len());
+        for (galois, host_mat) in direct_s2c_diagonals {
+            let num_rows = galois.len();
+            let mut prep = module.glwe_direct_linear_diagonals_prepared_alloc(n.into(), base2k, galois);
+            scratch.scope(|scratch| {
+                let mat_bytes = BE::mat_znx_bytes_of(n, num_rows, 1, 1, 1);
+                let (mut region, mut rest) = scratch.take_region(mat_bytes);
+                BE::copy_host_to_view(&mut region, host_mat.data().as_ref());
+                let mat_ref = MatZnx::<BE::BufRef<'_>, BE::ZnxWord, HalStandard>::from_data(
+                    BE::view_ref_mut(&region),
+                    n,
+                    num_rows,
+                    1,
+                    1,
+                    1,
+                );
+                module.glwe_direct_linear_diagonals_prepare(&mut prep, &mat_ref, &mut rest);
+            });
+            prepared_direct_s2c.push(prep);
+        }
         let coeffs_to_slots_bypass = coeffs_to_slots_bypass
             .map(|unprepared| module.ckks_dft_matrix_prepare_alloc(&unprepared, scratch))
             .transpose()?;
@@ -293,9 +459,21 @@ impl<BE: Backend, F> BootstrappingContext<BE, F> {
                 })
             })
             .transpose()?;
+        let grouped_plan = plan
+            .grouped_public_fft_raise()
+            .then(|| {
+                GroupedPublicFftPlan::new(
+                    n,
+                    plan.coeffs_to_slots().schedule().steps[0].depth,
+                    plan.log_secret_gap(),
+                    plan.coeffs_to_slots().scaling().unwrap_or(1.0),
+                )
+            })
+            .transpose()?;
         let mod_raise = ModRaisePrepared {
             plan: plan.mod_raise(),
             first_factor: coeffs_to_slots_first_factor,
+            grouped_plan,
         };
         let mut context = BootstrappingContextPrepared {
             plan,
@@ -304,6 +482,7 @@ impl<BE: Backend, F> BootstrappingContext<BE, F> {
             mod_raise,
             coeffs_to_slots_bypass,
             slots_to_coeffs,
+            direct_s2c_diagonals: prepared_direct_s2c,
             eval_mod,
             eval_mod_ci,
             rotation_key_offsets: Vec::new(),
@@ -345,11 +524,13 @@ where
         scratch: &mut ScratchArena<'_, BE>,
     ) -> Result<Self>
     where
+        BE: CKKSEncodingImpl<f64, HalStandard>,
         Module<BE>: CKKSDFTMatrixPreparedFactory<BE>
             + CKKSDFTOps<BE>
             + CKKSDFTMatrixOps<BE, F>
             + CKKSEncodingOps<BE, F>
-            + CKKSRightOperandPreparedFactory<BE>,
+            + CKKSRightOperandPreparedFactory<BE>
+            + GLWEDirectLinear<BE>,
         Module<BE>: CKKSEncodingOps<BE, F, ConjugateInvariant>,
         CKKSPlaintextOwned<BE>: GLWEToBackendRef<BE> + CKKSCtBounds + GLWEDiagonalProd<BE>,
     {
@@ -417,6 +598,7 @@ where
         scratch: &mut ScratchArena<'_, BE>,
     ) -> Result<BootstrappingContext<BE, F>>
     where
+        BE: CKKSEncodingImpl<f64, HalStandard>,
         Module<BE>: CKKSDFTMatrixOps<BE, F> + CKKSEncodingOps<BE, F>,
         Module<BE>: CKKSEncodingOps<BE, F, ConjugateInvariant>,
     {
@@ -434,6 +616,7 @@ where
             base2k,
             plan.eval_mod,
             [pre, post],
+            plan.input_log_amplify(),
             context.coeffs_to_slots.plan(),
             scratch,
         )?);
@@ -448,12 +631,14 @@ where
         scratch: &mut ScratchArena<'_, BE>,
     ) -> Result<BootstrappingContext<BE, F>>
     where
+        BE: CKKSEncodingImpl<f64, HalStandard>,
         Module<BE>: CKKSDFTMatrixOps<BE, F> + CKKSEncodingOps<BE, F>,
     {
         let log_n = plan.check_log_gap_fits(module.log_n())?;
-        let coeffs_to_slots = module.ckks_dft_matrix_new::<Encode, Split>(base2k, &plan.c2s_for_compilation(), scratch)?;
-        // A first factor left to the modulus raise is evaluated from its plaintexts, and a last one `u` folds into by
-        // the conversions of the conjugate-invariant ring: neither by the matrix.
+        let mut coeffs_to_slots = module.ckks_dft_matrix_new::<Encode, Split>(base2k, &plan.c2s_for_compilation(), scratch)?;
+        // A first factor left to the modulus raise is evaluated from its plaintexts (or skipped
+        // completely when the grouped public-FFT raise evaluates it), and a last one `u` folds into
+        // by the conversions of the conjugate-invariant ring: neither by the matrix.
         let folds_u = matches!(
             plan.eval_mod_ring(),
             EvalModRing::ConjugateInvariant {
@@ -461,9 +646,26 @@ where
                 ..
             }
         );
-        let (coeffs_to_slots_first_factor, coeffs_to_slots) =
-            coeffs_to_slots.split_off(&plan.coeffs_to_slots, folds_u, plan.log_group_size());
-        let slots_to_coeffs = module.ckks_dft_matrix_new::<Decode, Split>(base2k, &plan.slots_to_coeffs, scratch)?;
+        let (coeffs_to_slots_first_factor, coeffs_to_slots) = if plan.grouped_public_fft_raise() {
+            coeffs_to_slots.inner.plan.skip_first_factor = false;
+            if folds_u {
+                coeffs_to_slots.inner.factors.pop();
+            }
+            let DFTMatrixFactors { plan, factors, .. } = coeffs_to_slots.inner;
+            (None, DFTMatrix::from_factors(DFTMatrixFactors::new(plan, factors)))
+        } else {
+            coeffs_to_slots.split_off(&plan.coeffs_to_slots, folds_u, plan.log_group_size())
+        };
+        let (slots_to_coeffs, direct_s2c_diagonals) = if plan.s2c_direct() {
+            let diags = build_direct_s2c_diagonals(module, log_n, &plan.slots_to_coeffs)?;
+            let empty = DFTMatrix::from_factors(DFTMatrixFactors::new(plan.slots_to_coeffs.clone(), Vec::new()));
+            (empty, diags)
+        } else {
+            (
+                module.ckks_dft_matrix_new::<Decode, Split>(base2k, &plan.slots_to_coeffs, scratch)?,
+                Vec::new(),
+            )
+        };
         let eval_mod = match plan.eval_mod_ring() {
             EvalModRing::Standard => Some(ckks_eval_mod_compile::<BE, F, poulpy_hal::layouts::Standard>(
                 base2k,
@@ -481,10 +683,12 @@ where
         Ok(BootstrappingContext {
             plan: plan.clone(),
             log_n,
+            base2k,
             coeffs_to_slots,
             coeffs_to_slots_first_factor,
             coeffs_to_slots_bypass,
             slots_to_coeffs,
+            direct_s2c_diagonals,
             eval_mod,
             eval_mod_ci: None,
         })

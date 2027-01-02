@@ -131,6 +131,13 @@ impl Backend for NTT4x30Portable {
         buf[src_len..].fill(0);
     }
 
+    fn as_host_bytes_ref<'a>(buf: &'a Self::BufRef<'_>) -> Option<&'a [u8]> {
+        Some(buf)
+    }
+    fn as_host_bytes_mut<'a>(buf: &'a mut Self::BufMut<'_>) -> Option<&'a mut [u8]> {
+        Some(buf)
+    }
+
     fn wipe_view(buf: &mut Self::BufMut<'_>) {
         poulpy_hal::wipe_bytes(buf);
     }

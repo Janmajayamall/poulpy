@@ -1,14 +1,14 @@
 //! EvalMod on the conjugate-invariant ring: the conversions there and back around one EvalMod.
 
 use poulpy_core::{
-    GLWEBytesOf, GLWECIEmbed, GLWECITrace, GLWEKeyswitch, GLWELinearTransformationBabyStepsBytesOf, GLWERotate, GLWESwitchDegree,
-    LinearTransformationPrepared, ScratchArenaTakeGLWELinearTransformationBabySteps,
+    GLWEBytesOf, GLWECIEmbed, GLWECITrace, GLWECIWeightedConversion, GLWEKeyswitch, GLWELinearTransformationBabyStepsBytesOf,
+    GLWENormalize, GLWERotate, GLWESwitchDegree, LinearTransformationPrepared, ScratchArenaTakeGLWELinearTransformationBabySteps,
     layouts::{
-        GLWELayout, GLWEToBackendMut, GLWEToBackendRef, GetAutomorphismKey, LWEInfos, LinearTransformationPlan, SetK,
-        prepared::GGLWEPreparedToBackendRef,
+        GLWECIWeightedEmbedLayout, GLWECIWeightedTraceLayout, GLWELayout, GLWEToBackendMut, GLWEToBackendRef, GetAutomorphismKey,
+        LWEInfos, LinearTransformationPlan, SetK, galois_at, galois_of_rotation, prepared::GGLWEPreparedToBackendRef,
     },
 };
-use poulpy_hal::layouts::{Backend, ConjugateInvariant, Module, ScratchArena};
+use poulpy_hal::layouts::{Backend, ConjugateInvariant, Module, ScratchArena, Standard};
 
 use crate::{
     CKKSCtBounds, CKKSInfos, CKKSLayout, CKKSResult as Result, GLWEPlaintextMeta, SetCKKSInfos, SlotsKind,
@@ -19,6 +19,7 @@ use crate::{
     layouts::{
         BootstrappingKeys, BootstrappingKeysLayout, CKKSEvalModInfos, EvalModCIPrepared, ScratchArenaTakeCKKSCiphertext,
         bootstrapping::{CIPreForm, bootstrap_layouts},
+        validation::CIKeys,
     },
     reference::linear_transformation::PlaintextDiagonalKeys,
 };
@@ -39,12 +40,51 @@ where
         + GLWELinearTransformationBabyStepsBytesOf<BE>
         + GLWEKeyswitch<BE>
         + GLWECITrace<BE>
+        + GLWECIWeightedConversion<BE>
+        + GLWENormalize<BE>
+        + GLWENormalize<BE, ConjugateInvariant>
         + CKKSMulOps<BE>
         + CKKSAddOps<BE>
         + CKKSLinearTransformationOps<BE>
         + GLWERotate<BE>,
     Module<BE>: CKKSEvalModOps<BE, ConjugateInvariant> + CKKSPow2Ops<BE, ConjugateInvariant> + CKKSSubOps<BE, ConjugateInvariant>,
 {
+    let ct_bytes = BE::scratch_aligned(module.glwe_bytes_of_from_infos(boot_layout));
+    let eval_mod = <Module<BE> as CKKSEvalModOps<BE, ConjugateInvariant>>::ckks_eval_mod_tmp_bytes(
+        module,
+        boot_layout,
+        boot_layout,
+        &eval_mod_ci.eval_mod,
+        &keys_layout.tensor_key,
+    );
+    if let Some(fused) = &keys_layout.fused_ci_conversion {
+        let order = 2 * boot_layout.n().as_usize() as i64;
+        let trace_layout = GLWECIWeightedTraceLayout {
+            key_layout: fused.trace_key,
+            galois_elements: vec![
+                1,
+                galois_at(galois_of_rotation(1), order),
+                galois_at(galois_of_rotation(-1), order),
+            ],
+        };
+        let embed_layout = GLWECIWeightedEmbedLayout {
+            key_layout: fused.embed_key,
+        };
+        let trace = module.glwe_ci_weighted_trace_eval_tmp_bytes(boot_layout, boot_layout, &trace_layout);
+        let embed = module.glwe_ci_weighted_embed_eval_tmp_bytes(boot_layout, boot_layout, &embed_layout);
+        let norm_std = ct_bytes + <Module<BE> as GLWENormalize<BE, Standard>>::glwe_normalize_tmp_bytes(module);
+        let norm_ci = <Module<BE> as GLWENormalize<BE, ConjugateInvariant>>::glwe_normalize_tmp_bytes(module);
+        let erp = <Module<BE> as CKKSPow2Ops<BE, ConjugateInvariant>>::ckks_mul_pow2_tmp_bytes(module, boot_layout.size()).max(
+            <Module<BE> as CKKSSubOps<BE, ConjugateInvariant>>::ckks_sub_tmp_bytes(module, boot_layout.size()),
+        );
+        return (2 + usize::from(eval_round_plus)) * ct_bytes
+            + (ct_bytes + trace)
+                .max(norm_std)
+                .max(norm_ci)
+                .max(embed)
+                .max(erp)
+                .max(eval_mod);
+    }
     // A layout without conversions fails at the bootstrap.
     let Some((trace_key, embed_key)) = &keys_layout.conversion_keys else {
         return 0;
@@ -81,6 +121,7 @@ where
                 + 2 * BE::scratch_aligned(module.glwe_bytes_of_from_infos(boot_layout))
                 + factors.max(embedded_bytes + module.glwe_rotate_tmp_bytes().max(module.ckks_add_tmp_bytes(embedded.size())))
         }
+        CIPreForm::FusedButterfly { .. } => 0,
     };
     let conversions = pre
         .max(module.ckks_mul_pt_tmp_bytes(&embedded, &embedded, &eval_mod_ci.post))
@@ -94,14 +135,6 @@ where
             boot_layout.size(),
         ))
         .max(trace);
-    let eval_mod = <Module<BE> as CKKSEvalModOps<BE, ConjugateInvariant>>::ckks_eval_mod_tmp_bytes(
-        module,
-        boot_layout,
-        boot_layout,
-        &eval_mod_ci.eval_mod,
-        &keys_layout.tensor_key,
-    );
-    let ct_bytes = BE::scratch_aligned(module.glwe_bytes_of_from_infos(boot_layout));
     embedded_bytes + (2 + usize::from(eval_round_plus)) * ct_bytes + conversions.max(eval_mod)
 }
 
@@ -147,6 +180,9 @@ where
 
 /// One EvalMod for all `N` coefficients, on the conjugate-invariant ring: `a` to degree `2N`, its
 /// product by `u`, the trace onto the CI ring, EvalMod there, and back by the embedding and `v`.
+/// When `pre` uses [`CIPreForm::FusedButterfly`], both conversions run directly at degree `N` via
+/// pre-weighted keys and return `Some(final_k)` if `res` was already rounded canonically to the
+/// post-guard output width.
 /// `module` serves both rings, so the two rings share one arena.
 #[expect(
     clippy::too_many_arguments,
@@ -158,15 +194,18 @@ pub(super) fn eval_mod_on_ci<BE, F, R, A, P, K>(
     a: &A,
     plan: &P,
     eval_mod_ci: &EvalModCIPrepared<BE, F>,
-    (tensor_key, trace_key, embed_key): (&K::CITensorKey, &K::TraceKey, &K::EmbedKey),
+    ci_keys: CIKeys<'_, BE, K>,
     keys: &K,
     scratch: &mut ScratchArena<'_, BE>,
-) -> Result<()>
+) -> Result<Option<usize>>
 where
     BE: Backend,
     Module<BE>: GLWEKeyswitch<BE>
         + GLWECITrace<BE>
         + GLWECIEmbed<BE>
+        + GLWECIWeightedConversion<BE>
+        + GLWENormalize<BE>
+        + GLWENormalize<BE, ConjugateInvariant>
         + GLWERotate<BE>
         + GLWESwitchDegree<BE>
         + CKKSLinearTransformationOps<BE>
@@ -179,6 +218,77 @@ where
     K: BootstrappingKeys<BE>,
 {
     let boot_layout = bootstrap_layouts(&*res, a).0.glwe_layout;
+    if let CIKeys::Fused {
+        tensor_key,
+        trace: trace_prep,
+        embed: embed_prep,
+    } = ci_keys
+    {
+        let meta = GLWEPlaintextMeta {
+            slots: SlotsKind::Real,
+            ..a.meta()
+        };
+        let (mut traced, scratch) = scratch
+            .borrow()
+            .take_ckks_ciphertext_scratch::<_, ConjugateInvariant>(&boot_layout, meta);
+        let (mut reduced, mut scratch) = scratch.take_ckks_ciphertext_scratch::<_, ConjugateInvariant>(&boot_layout, meta);
+        let traced_k = a.k().as_usize().saturating_sub(eval_mod_ci.pre_consumed_bits());
+        if a.to_backend_ref().is_canonical() {
+            module.glwe_ci_weighted_trace_eval(&mut traced, traced_k.into(), a, trace_prep, &mut scratch.borrow());
+        } else {
+            let (mut norm_a, mut rest) = scratch.borrow().take_ckks_ciphertext_scratch(&boot_layout, a.meta());
+            norm_a.set_k(a.k());
+            module.glwe_normalize(&mut norm_a, a, &mut rest);
+            module.glwe_ci_weighted_trace_eval(&mut traced, traced_k.into(), &norm_a, trace_prep, &mut rest);
+        }
+        traced.set_meta(meta);
+
+        let (scaled, mut scratch) = if plan.eval_round_plus() {
+            let log2_k = plan.eval_mod_plan().f_mod_interval.trailing_zeros() as usize;
+            let (mut scaled, mut rest) =
+                scratch.take_ckks_ciphertext_scratch::<_, ConjugateInvariant>(&boot_layout, traced.meta());
+            scaled.set_k(traced.k());
+            module.ckks_mul_pow2_into(log2_k, &mut scaled, &traced, &mut rest)?;
+            (Some(scaled), rest)
+        } else {
+            (None, scratch)
+        };
+
+        reduced.set_k(traced.k());
+        module.ckks_eval_mod(
+            &mut reduced,
+            &mut traced,
+            &eval_mod_ci.eval_mod,
+            tensor_key,
+            &mut scratch.borrow(),
+        )?;
+        if let Some(scaled) = &scaled {
+            module.ckks_sub_assign(&mut reduced, scaled, &mut scratch)?;
+        }
+        if !reduced.is_canonical() {
+            module.glwe_normalize_assign(&mut reduced, &mut scratch.borrow());
+        }
+        let out_k = reduced.k().as_usize().saturating_sub(eval_mod_ci.post.log_delta());
+        let guard = if plan.eval_round_plus() { 0 } else { plan.c2s_guard_bits() };
+        let final_k = out_k.saturating_sub(guard);
+        module.glwe_ci_weighted_embed_eval(res, final_k.into(), &reduced, embed_prep, &mut scratch.borrow());
+        // Label `res` at `out_k` and `reduced.meta()` so `stamp_eval_mod_output` removes
+        // `c2s_guard_bits` onto `final_k` without double-rounding `res.data()`.
+        res.set_meta(GLWEPlaintextMeta {
+            slots: SlotsKind::Real,
+            ..reduced.meta()
+        });
+        res.set_k(out_k.into());
+        return Ok(Some(final_k));
+    }
+    let CIKeys::Standard {
+        tensor_key,
+        trace_key,
+        embed_key,
+    } = ci_keys
+    else {
+        unreachable!("fused variant returned above");
+    };
     let wide_layout = GLWELayout {
         n: (2 * boot_layout.n.as_usize()).into(),
         ..boot_layout
@@ -196,6 +306,7 @@ where
         CIPreForm::Folded { even, odd, plans } => {
             ci_folded_pre(module, &mut embedded, a, [even, odd], &plans[0], keys, &mut scratch)?
         }
+        CIPreForm::FusedButterfly { .. } => unreachable!("fused variant handled above"),
     }
     let meta = GLWEPlaintextMeta {
         slots: SlotsKind::Real,
@@ -246,5 +357,5 @@ where
     res.set_k(embedded.k());
     module.glwe_switch_degree(res, &embedded);
     res.set_meta(embedded.meta());
-    Ok(())
+    Ok(None)
 }

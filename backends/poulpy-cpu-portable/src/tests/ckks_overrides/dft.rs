@@ -701,6 +701,9 @@ fn bootstrap_sizing_includes_selected_dft_workspace() {
         conversion_keys: None,
         tensor_key: key,
         encapsulation: None,
+        direct_s2c_stages: Vec::new(),
+        grouped_first_factor_batch: false,
+        fused_ci_conversion: None,
     };
     let src = module.ckks_ciphertext_alloc::<poulpy_hal::layouts::Standard>(16usize.into(), 64usize.into());
     let dst = module.ckks_ciphertext_alloc::<poulpy_hal::layouts::Standard>(16usize.into(), 256usize.into());

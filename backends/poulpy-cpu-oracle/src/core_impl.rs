@@ -46,6 +46,12 @@ macro_rules! impl_oracle_core_standard {
 impl_oracle_core!(FFT64Oracle);
 impl_oracle_core_standard!(FFT64Oracle);
 ::poulpy_core::impl_glwe_ci_conversion_reference_full!(FFT64Oracle);
+::poulpy_core::impl_glwe_direct_linear_reference_full!(FFT64Oracle);
+::poulpy_core::impl_glwe_keyswitch_batch_reference_full!(FFT64Oracle);
+::poulpy_core::impl_glwe_ci_weighted_conversion_reference_full!(FFT64Oracle);
 impl_oracle_core!(NTT4x30Oracle);
 impl_oracle_core_standard!(NTT4x30Oracle);
 ::poulpy_core::impl_glwe_ci_conversion_reference_full!(NTT4x30Oracle);
+::poulpy_core::impl_glwe_direct_linear_reference_full!(NTT4x30Oracle);
+::poulpy_core::impl_glwe_keyswitch_batch_reference_full!(NTT4x30Oracle);
+::poulpy_core::impl_glwe_ci_weighted_conversion_reference_full!(NTT4x30Oracle);

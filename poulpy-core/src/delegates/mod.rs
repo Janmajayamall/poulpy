@@ -6,12 +6,15 @@
 
 mod automorphism;
 mod ci_conversion;
+mod ci_weighted;
 mod conversion;
 mod decompression;
 mod decryption;
+mod direct_linear;
 mod encryption;
 mod external_product;
 mod factored_evaluation;
+mod keyswitch_batch;
 mod keyswitching;
 mod linear_transformation;
 mod operations;

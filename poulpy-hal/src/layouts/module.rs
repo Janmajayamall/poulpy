@@ -266,6 +266,16 @@ pub trait Backend: Sized + Sync + Send + PartialEq + Eq {
     /// `src.len()` is at most the byte length of `buf`; the bytes past
     /// `src.len()` are zeroed.
     fn copy_host_to_view(buf: &mut Self::BufMut<'_>, src: &[u8]);
+    /// Direct read-only slice view when backend buffers live in host RAM; device backends return `None`.
+    fn as_host_bytes_ref<'a>(buf: &'a Self::BufRef<'_>) -> Option<&'a [u8]> {
+        let _ = buf;
+        None
+    }
+    /// Direct mutable slice view when backend buffers live in host RAM; device backends return `None`.
+    fn as_host_bytes_mut<'a>(buf: &'a mut Self::BufMut<'_>) -> Option<&'a mut [u8]> {
+        let _ = buf;
+        None
+    }
     /// Zeroes every byte of a mutable view, even when the view is released
     /// right after and never read again.
     ///

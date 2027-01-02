@@ -153,6 +153,9 @@ impl Client {
                 encapsulation_keys: None,
                 first_factor_keys: HashMap::new(),
                 conversion_keys: None,
+                direct_s2c_stages: Vec::new(),
+                grouped_first_factor_batch: false,
+                fused_ci_conversion: None,
             },
         })
     }

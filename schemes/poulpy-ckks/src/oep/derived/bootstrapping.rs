@@ -1,12 +1,12 @@
 //! The bootstrap and the functional bootstrap, composed from the public steps.
 use poulpy_core::{
-    GLWEBytesOf,
+    GLWEBytesOf, GLWEDirectLinear,
     layouts::{GLWELayout, GLWEToBackendMut, GLWEToBackendRef, LWEInfos, SetBSGSMeta},
 };
 use poulpy_hal::layouts::{Backend, Module, ScratchArena};
 
 use crate::{
-    CKKSCtBounds, CKKSInfos, CKKSLayout, CKKSResult as Result, SetCKKSInfos, SlotLayout,
+    CKKSCtBounds, CKKSInfos, CKKSLayout, CKKSResult as Result, GLWEPlaintextMeta, SetCKKSInfos, SlotLayout, SlotsKind,
     api::{CKKSAddOps, CKKSBootstrappingOps, CKKSCopyOps, CKKSDFTOps, CKKSPow2Ops},
     layouts::{
         BootstrappingContextPrepared, BootstrappingKeys, BootstrappingKeysLayout, BootstrappingPipeline, BootstrappingRun,
@@ -74,12 +74,25 @@ where
     let stages = match ctx.pipeline() {
         BootstrappingPipeline::S2CFirst => {
             let input = match CKKSDFTFactors::<BE, Decode, Standard>::dft_plan(&run).slot_layout() {
+                SlotLayout::Full if ctx.s2c_direct() || ctx.input_log_amplify() > 0 => {
+                    module.ckks_mul_pow2_tmp_bytes(in_layout.size())
+                }
                 SlotLayout::Full => module.ckks_double_tmp_bytes(in_layout.size()),
                 SlotLayout::Replicated(_) => module.ckks_copy_tmp_bytes(&in_layout, a),
             };
-            let before_raise = dft_tmp_bytes::<_, Decode, Standard, _>(module, &in_layout, &in_layout, &run, keys_layout)
-                .max(input)
-                .max(raise);
+            let before_raise = if ctx.s2c_direct() {
+                let s2c = keys_layout
+                    .direct_s2c_stages
+                    .iter()
+                    .map(|stage| module.glwe_direct_linear_stage_eval_tmp_bytes(&in_layout, &in_layout, stage))
+                    .max()
+                    .unwrap_or(0);
+                in_bytes + s2c.max(input).max(raise)
+            } else {
+                dft_tmp_bytes::<_, Decode, Standard, _>(module, &in_layout, &in_layout, &run, keys_layout)
+                    .max(input)
+                    .max(raise)
+            };
             after_raise.max(in_bytes + before_raise)
         }
         BootstrappingPipeline::C2SFirst => {
@@ -169,15 +182,58 @@ where
 {
     scratch.scope(|scratch| {
         let (mut coeffs, mut scratch) = scratch.take_ckks_ciphertext_scratch(layout, a.meta());
+        let direct_diags = run.direct_s2c_diagonals();
         if CKKSDFTFactors::<BE, Decode, Standard>::dft_plan(run).slot_layout() == SlotLayout::Full {
-            // The split path's `2 * a`: a `Split` decode matrix equals the standard one once its halves recombine.
-            module.ckks_double_into(&mut coeffs, a, &mut scratch)?;
+            if !direct_diags.is_empty() || run.input_log_amplify() > 0 {
+                // The split path's `2 * a`, optionally amplified by `2^input_log_amplify`;
+                // `ckks_mul_pow2_into` also canonicalizes `coeffs` for direct S2C stages.
+                module.ckks_mul_pow2_into(1 + run.input_log_amplify(), &mut coeffs, a, &mut scratch)?;
+            } else {
+                // The split path's `2 * a`: a `Split` decode matrix equals the standard one once its halves recombine.
+                module.ckks_double_into(&mut coeffs, a, &mut scratch)?;
+            }
         } else {
             // At scaling 1: halving the diagonals for a doubled input costs them a bit of precision.
             module.ckks_copy(&mut coeffs, a, &mut scratch)?;
         }
-        module.ckks_slots_to_coeffs_assign(&mut coeffs, run, keys, &mut scratch)?;
-        module.ckks_mod_raise(z, &mut coeffs, run, keys, &mut scratch)
+        if !direct_diags.is_empty() {
+            let stages = keys
+                .direct_s2c_stages()
+                .expect("direct S2C stages validated at bootstrap entry");
+            let step_bits = CKKSDFTFactors::<BE, Decode, Standard>::dft_plan(run)
+                .coeffs_meta()
+                .log_delta();
+            let (mut tmp, mut rest) = scratch.take_ckks_ciphertext_scratch(layout, coeffs.meta());
+            let mut in_coeffs = true;
+            for (diag, stage) in direct_diags.iter().zip(stages) {
+                if in_coeffs {
+                    let res_k = (coeffs.k().as_usize() - step_bits).into();
+                    let next_meta = GLWEPlaintextMeta {
+                        slots: SlotsKind::Complex,
+                        ..coeffs.meta()
+                    };
+                    module.glwe_direct_linear_stage_eval(&mut tmp, res_k, &coeffs, diag, stage, &mut rest);
+                    tmp.set_meta(next_meta);
+                } else {
+                    let res_k = (tmp.k().as_usize() - step_bits).into();
+                    let next_meta = GLWEPlaintextMeta {
+                        slots: SlotsKind::Complex,
+                        ..tmp.meta()
+                    };
+                    module.glwe_direct_linear_stage_eval(&mut coeffs, res_k, &tmp, diag, stage, &mut rest);
+                    coeffs.set_meta(next_meta);
+                }
+                in_coeffs = !in_coeffs;
+            }
+            if in_coeffs {
+                module.ckks_mod_raise(z, &mut coeffs, run, keys, &mut rest)
+            } else {
+                module.ckks_mod_raise(z, &mut tmp, run, keys, &mut rest)
+            }
+        } else {
+            module.ckks_slots_to_coeffs_assign(&mut coeffs, run, keys, &mut scratch)?;
+            module.ckks_mod_raise(z, &mut coeffs, run, keys, &mut scratch)
+        }
     })
 }
 

@@ -362,6 +362,12 @@ pub enum LinearTransformationStrategy {
     /// Use an explicit BSGS giant-step width, in slots. For the cost-optimal width, call
     /// [`optimal_bsgs_giant_step`] and pass the result here.
     Bsgs { giant_step: usize },
+    /// Centered BSGS grouping: each diagonal rotation `r` is mapped to the nearest multiple of `giant_step`,
+    /// keeping baby rotations centered around zero (`[-floor(giant_step / 2), floor((giant_step - 1) / 2)]`).
+    ///
+    /// For symmetric diagonal sets (such as DFT factors `[-k..=k]`), centered grouping cuts baby rotations and
+    /// key switches compared to unsigned modular BSGS. Evaluated with [`BsgsRotations::PerRotation`].
+    BsgsCentered { giant_step: usize },
     /// The BSGS schedule of [`Self::Bsgs`], evaluated with the keys of
     /// [`BsgsRotations::PowersOfTwo`].
     BsgsPowersOfTwo { giant_step: usize },
@@ -598,6 +604,57 @@ where
     best_step
 }
 
+/// Returns a centered BSGS schedule for the provided non-zero diagonals.
+///
+/// Each diagonal rotation `r` in `[0, slots)` is mapped to its signed representative
+/// `r_signed` in `(-slots/2, slots/2]`, rounded to the nearest multiple `q * giant_step` via
+/// `q = (r_signed + giant_step / 2).div_euclid(giant_step)`, giving
+/// `giant_rot = (q * giant_step).rem_euclid(slots)` and `baby_rot = (r - giant_rot).rem_euclid(slots)`.
+pub(crate) fn linear_transformation_plan_centered<I>(diagonals: I, slots: usize, giant_step: usize) -> LinearTransformationPlan
+where
+    I: IntoIterator<Item = i64>,
+{
+    assert!(slots > 0, "linear transformation slot count must be non-zero");
+    assert!(giant_step > 0, "linear transformation giant step must be non-zero");
+
+    let g = giant_step as i64;
+    let s = slots as i64;
+    let mut by_giant: BTreeMap<(bool, i64), Vec<(i64, i64)>> = BTreeMap::new();
+    let mut baby_rots: BTreeSet<i64> = BTreeSet::from([0]);
+    for diagonal in diagonals {
+        let (conjugate, rotation) = diagonal_parts(diagonal, slots);
+        let r_signed = if 2 * rotation > s { rotation - s } else { rotation };
+        let q = (r_signed + g / 2).div_euclid(g);
+        let giant_rot = (q * g).rem_euclid(s);
+        let baby_rot = (rotation - giant_rot).rem_euclid(s);
+        baby_rots.insert(baby_rot);
+        by_giant.entry((conjugate, giant_rot)).or_default().push((rotation, baby_rot));
+    }
+
+    let baby_galois: Vec<i64> = baby_rots.iter().map(|&rot| galois_of_rotation(rot)).collect();
+
+    let mut giant_galois = Vec::with_capacity(by_giant.len());
+    let mut index = Vec::with_capacity(by_giant.len());
+    for ((conjugate, rot), mut diagonals) in by_giant {
+        diagonals.sort_unstable();
+        diagonals.dedup_by_key(|(diagonal, _)| *diagonal);
+        giant_galois.push(galois_from_parts(conjugate, rot));
+        index.push(
+            diagonals
+                .into_iter()
+                .map(|(_, baby_rot)| galois_of_rotation(baby_rot))
+                .collect(),
+        );
+    }
+
+    LinearTransformationPlan {
+        baby_galois,
+        giant_galois,
+        index,
+        rotations: BsgsRotations::PerRotation,
+    }
+}
+
 /// Derives an index schedule from diagonals and a strategy.
 fn linear_transform_index<I>(diagonals: I, slots: usize, strategy: LinearTransformationStrategy) -> LinearTransformationPlan
 where
@@ -605,6 +662,9 @@ where
 {
     match strategy {
         LinearTransformationStrategy::Bsgs { giant_step } => linear_transformation_plan(diagonals, slots, giant_step),
+        LinearTransformationStrategy::BsgsCentered { giant_step } => {
+            linear_transformation_plan_centered(diagonals, slots, giant_step)
+        }
         LinearTransformationStrategy::BsgsPowersOfTwo { giant_step } => {
             let plan = linear_transformation_plan(diagonals, slots, giant_step);
             let baby_step = plan
@@ -964,5 +1024,74 @@ mod hypercube_tests {
         // 2 x 16 automorphisms: 4 x 8 or 8 x 4, so 10 key switches.
         let all: BTreeSet<HypercubeCoordinate> = (0..2).flat_map(|i| (0..16).map(move |j| (i, j))).collect();
         assert_eq!(key_switches(&hypercube_bsgs_schedule(&all, 16)), 10);
+    }
+
+    #[test]
+    fn bsgs_centered_groups_symmetric_diagonals_compactly() {
+        // 15 symmetric diagonals [-7..=7] * 16 on 32768 slots with giant_step = 48:
+        // 3 babies (0, +16, -16) x 5 giants (0, +-48, +-96) => 6 non-identity keys.
+        let slots = 32768usize;
+        let galois: Vec<i64> = (-7i64..=7)
+            .map(|k| galois_from_parts(false, (k * 16).rem_euclid(slots as i64)))
+            .collect();
+        let plan = LinearTransformationLayout {
+            galois: galois.clone(),
+            slots,
+            strategy: LinearTransformationStrategy::BsgsCentered { giant_step: 48 },
+        }
+        .index();
+        assert_eq!(plan.baby_galois.len(), 3, "expected 3 babies (0, +-16)");
+        assert_eq!(plan.giant_galois.len(), 5, "expected 5 giants (0, +-48, +-96)");
+        assert_eq!(plan.galois_elements(2 * 65536).len(), 6);
+        let mut covered: Vec<(bool, i64)> = plan
+            .giant_galois
+            .iter()
+            .zip(&plan.index)
+            .flat_map(|(&giant, babies)| {
+                babies
+                    .iter()
+                    .map(move |&baby| diagonal_parts(galois_compose(giant, baby), slots))
+            })
+            .collect();
+        covered.sort_unstable();
+        let mut want: Vec<(bool, i64)> = galois.iter().map(|&p| diagonal_parts(p, slots)).collect();
+        want.sort_unstable();
+        assert_eq!(covered, want);
+
+        // Even giant_step = 4 with conjugated and non-conjugated diagonals covers every diagonal once.
+        let small_slots = 16usize;
+        let mixed: Vec<i64> = [
+            (false, 0),
+            (false, 1),
+            (false, 2),
+            (false, 14),
+            (false, 15),
+            (true, 3),
+            (true, 13),
+        ]
+        .into_iter()
+        .map(|(c, r)| galois_from_parts(c, r))
+        .collect();
+        let plan_even = LinearTransformationLayout {
+            galois: mixed.clone(),
+            slots: small_slots,
+            strategy: LinearTransformationStrategy::BsgsCentered { giant_step: 4 },
+        }
+        .index();
+        assert!(plan_even.baby_galois.len() <= 4);
+        let mut covered: Vec<(bool, i64)> = plan_even
+            .giant_galois
+            .iter()
+            .zip(&plan_even.index)
+            .flat_map(|(&giant, babies)| {
+                babies
+                    .iter()
+                    .map(move |&baby| diagonal_parts(galois_compose(giant, baby), small_slots))
+            })
+            .collect();
+        covered.sort_unstable();
+        let mut want: Vec<(bool, i64)> = mixed.iter().map(|&p| diagonal_parts(p, small_slots)).collect();
+        want.sort_unstable();
+        assert_eq!(covered, want);
     }
 }

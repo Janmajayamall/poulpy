@@ -1,6 +1,7 @@
 pub mod glwe;
 pub mod lwe;
 
+pub use glwe::gglwe_product_limbs;
 pub(crate) use glwe::*;
 
 use crate::layouts::{

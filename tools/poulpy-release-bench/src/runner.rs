@@ -192,7 +192,11 @@ fn preset_json(preset: &BootstrappingPreset, nominal_base2k: usize, pow2: bool) 
 /// is the bootstrap alone, synchronized.
 pub fn run<BE, BC>(args: &RunArgs, measure: Measure) -> Result<Value>
 where
-    BE: Backend<ZnxWord = i64> + HostStaged + MaxBase2k + 'static,
+    BE: Backend<ZnxWord = i64>
+        + poulpy_ckks::oep::CKKSEncodingImpl<f64, poulpy_hal::layouts::Standard>
+        + HostStaged
+        + MaxBase2k
+        + 'static,
     BC: TestContextBackend,
     Module<BE>: PresetRunModule<BE>
         + CKKSDFTOps<BE>

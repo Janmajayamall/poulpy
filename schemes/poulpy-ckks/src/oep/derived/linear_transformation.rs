@@ -48,7 +48,7 @@ where
     })
 }
 
-pub(crate) fn ckks_linear_transformation_eval_self_into_derived<BE, Dst, Src, P, H, Rg: Ring>(
+pub fn ckks_linear_transformation_eval_self_into_derived<BE, Dst, Src, P, H, Rg: Ring>(
     module: &Module<BE>,
     dst: &mut Dst,
     src: &Src,
@@ -135,7 +135,7 @@ where
     ckks_round_landing(op, module, dst, &x, src.log_delta(), &mut scratch)
 }
 
-pub(crate) fn ckks_linear_transformation_eval_self_assign_derived<BE, Dst, P, H, Rg: Ring>(
+pub fn ckks_linear_transformation_eval_self_assign_derived<BE, Dst, P, H, Rg: Ring>(
     module: &Module<BE>,
     dst: &mut Dst,
     lt: &LinearTransformation<P>,
@@ -162,7 +162,7 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn ckks_linear_transformation_eval_self_tmp_bytes_derived<BE, C, D, K, T, Rg: Ring>(
+pub fn ckks_linear_transformation_eval_self_tmp_bytes_derived<BE, C, D, K, T, Rg: Ring>(
     module: &Module<BE>,
     streamed: bool,
     ct: &C,

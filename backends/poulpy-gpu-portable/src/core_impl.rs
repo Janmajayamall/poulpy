@@ -1445,6 +1445,9 @@ macro_rules! impl_core_standard {
         ::poulpy_core::impl_ggsw_rotate_derived_full!($be);
         ::poulpy_core::impl_glwe_mul_xp_minus_one_reference_full!($be);
         ::poulpy_core::impl_glwe_ci_conversion_reference_full!($be);
+        ::poulpy_core::impl_glwe_direct_linear_reference_full!($be);
+        ::poulpy_core::impl_glwe_keyswitch_batch_reference_full!($be);
+        ::poulpy_core::impl_glwe_ci_weighted_conversion_reference_full!($be);
     };
 }
 

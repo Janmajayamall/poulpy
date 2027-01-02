@@ -83,6 +83,7 @@ pub(crate) struct StageWidths<'a> {
     pub(super) coeffs_to_slots: &'a DFTPlan,
     pub(super) coeffs_to_slots_bypass: Option<&'a DFTPlan>,
     pub(super) slots_to_coeffs: &'a DFTPlan,
+    pub(super) s2c_direct: bool,
     pub(super) eval_mod: &'a EvalModPlan,
 }
 
@@ -184,10 +185,12 @@ impl StageWidths<'_> {
             |key| &mut key.raised,
             self.coeffs_to_slots.key_offsets(log_n, cyclotomic_order),
         );
-        charge(
-            |key| &mut key.slots_to_coeffs,
-            self.slots_to_coeffs.key_offsets(log_n, cyclotomic_order),
-        );
+        if !self.s2c_direct {
+            charge(
+                |key| &mut key.slots_to_coeffs,
+                self.slots_to_coeffs.key_offsets(log_n, cyclotomic_order),
+            );
+        }
         if let Some(bypass) = self.coeffs_to_slots_bypass {
             charge(|key| &mut key.raised, bypass.key_offsets(log_n, cyclotomic_order));
         }
@@ -216,7 +219,35 @@ impl StageWidths<'_> {
     /// Widths of the ciphertexts the trace and the embedding switch on the way
     /// to the conjugate-invariant ring and back, if EvalMod runs there.
     pub(crate) fn conversions(&self, bootstrap_k: usize) -> Option<(usize, usize)> {
-        (self.eval_mod_ring != EvalModRing::Standard).then(|| self.eval_mod.conversion_widths(self.eval_mod_k(bootstrap_k)))
+        match self.eval_mod_ring {
+            EvalModRing::Standard => None,
+            EvalModRing::ConjugateInvariant {
+                pre: CIConversion::FusedButterfly { log_delta },
+                ..
+            } => {
+                // Fused trace consumes `log_delta` while switching, so it reads the ciphertext
+                // BEFORE `log_delta` is dropped.
+                let wide_end = bootstrap_k.saturating_sub(self.coeffs_to_slots.consumed_bits());
+                let reduced = wide_end.saturating_sub(log_delta + self.eval_mod.consumed_bits());
+                Some((wide_end, reduced))
+            }
+            EvalModRing::ConjugateInvariant { .. } => Some(self.eval_mod.conversion_widths(self.eval_mod_k(bootstrap_k))),
+        }
+    }
+
+    /// `(stage_in_k, stage_out_k)` for each stage of `slots_to_coeffs` on an S2C-first input of
+    /// `input_k` bits.
+    pub(crate) fn direct_s2c_stage_widths(&self, input_k: usize) -> Vec<(usize, usize)> {
+        let step_bits = self.slots_to_coeffs.coeffs_meta().log_delta();
+        let mut cur = input_k;
+        (0..self.slots_to_coeffs.num_factors())
+            .map(|_| {
+                let out = cur.saturating_sub(step_bits);
+                let pair = (cur, out);
+                cur = out;
+                pair
+            })
+            .collect()
     }
 
     /// Width of EvalMod's input: what CoeffsToSlots and the product by `u` leave.

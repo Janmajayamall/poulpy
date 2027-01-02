@@ -311,6 +311,9 @@ where
                 dense_to_sparse: tp.ksk_layout(log_modulus_in),
                 sparse_to_dense: None,
             }),
+            direct_s2c_stages: Vec::new(),
+            grouped_first_factor_batch: false,
+            fused_ci_conversion: None,
         };
         let boot_spec = ckks_spec(n, base2k, log_delta, k_boot - log_delta);
         let in_spec = ckks_spec(n, base2k, log_delta, k_in - log_delta);
@@ -1014,6 +1017,9 @@ where
             // The raise is the sparse-to-dense switch, with rows under the raised ciphertext.
             sparse_to_dense: Some(tp.ksk_offset_layout(k_boot, plan.raised_window(log_modulus_in))),
         }),
+        direct_s2c_stages: Vec::new(),
+        grouped_first_factor_batch: false,
+        fused_ci_conversion: None,
     };
     let scratch_size = bootstrap_setup_tmp_bytes(
         &module,
@@ -1374,6 +1380,9 @@ where
             dense_to_sparse: tp.ksk_layout(log_modulus_in),
             sparse_to_dense: Some(tp.ksk_layout(k_boot)),
         }),
+        direct_s2c_stages: Vec::new(),
+        grouped_first_factor_batch: false,
+        fused_ci_conversion: None,
     };
     let scratch_size = bootstrap_setup_tmp_bytes(
         &module,
@@ -1717,6 +1726,9 @@ where
             // The raise is the sparse-to-dense switch, with rows under the raised ciphertext.
             sparse_to_dense: Some(tp.ksk_offset_layout(k_boot, plan.raised_window(log_modulus_in))),
         }),
+        direct_s2c_stages: Vec::new(),
+        grouped_first_factor_batch: false,
+        fused_ci_conversion: None,
     };
     let scratch_size = bootstrap_setup_tmp_bytes(
         &module,

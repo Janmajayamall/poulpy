@@ -3,7 +3,7 @@ use poulpy_core::layouts::{
     TorusPrecision,
 };
 use poulpy_core::oep::GLWEMulPlainImpl;
-use poulpy_core::{GLWEBytesOf, GLWECopy, GLWENormalize};
+use poulpy_core::{GLWEBytesOf, GLWECopy, GLWENormalize, GLWETensoring};
 use poulpy_hal::api::{CnvOps, VecZnxBigNormalizeTmpBytes, VecZnxIdftApplyTmpBytes, VecZnxRshTmpBytes};
 use poulpy_hal::layouts::{Backend, Module, Ring};
 
@@ -83,12 +83,57 @@ where
         + CKKSRoundOps<BE, Rg>
         + CKKSMulAddOps<BE, Rg>
         + CKKSPolynomialEvaluationOps<BE, Rg>
-        + CKKSFactoredPolynomialEvaluationOps<BE, Rg>,
+        + CKKSFactoredPolynomialEvaluationOps<BE, Rg>
+        + GLWETensoring<BE, Rg>,
     R: CKKSCtBounds,
     C: CKKSCtBounds,
     P: CKKSCtBounds + BSGSMeta + IntPolyInfos,
     T: GGLWEInfos,
 {
+    if let crate::layouts::eval_mod::EvalModType::CompactCosScaled(scales) = params.plan.eval_mod_type {
+        let base2k = ct.base2k().as_usize();
+        let cols: usize = (ct.rank() + 1).into();
+        let mut k = [0usize; 9];
+        let mut budget = ct.log_budget();
+        for i in 0..8 {
+            k[i] = budget + scales[i];
+            budget = budget.saturating_sub(scales[i]);
+        }
+        k[8] = budget + scales[0];
+        let ct_bytes =
+            |width: usize| BE::scratch_aligned(BE::vec_znx_bytes_of(ct.n().as_usize(), cols, width.div_ceil(base2k).max(1)));
+        let layout_at = |width: usize, scale: usize| EvalModWorkCtInfos {
+            n: ct.n(),
+            base2k: ct.base2k(),
+            rank: ct.rank(),
+            max_size: width.div_ceil(base2k).max(1),
+            k: width.into(),
+            meta: GLWEPlaintextMeta {
+                scale: Scale::Log(scale),
+                slots: SlotsKind::Complex,
+                log_sparsity: ct.log_sparsity(),
+                slot_layout: ct.slot_layout(),
+            },
+        };
+        // 7 working ciphertexts: z(k[1]), t(k[2]), q/f/g(k[3]), u/v(k[4]).
+        let working = ct_bytes(k[1]) + ct_bytes(k[2]) + 3 * ct_bytes(k[3]) + 2 * ct_bytes(k[4]);
+        let mut max_step = module
+            .glwe_normalize_tmp_bytes()
+            .max(module.glwe_copy_tmp_bytes(&layout_at(k[0], scales[0]), ct));
+        for i in 0..8 {
+            let in_size = k[i].div_ceil(base2k).max(1);
+            let out_scale = if i == 7 { scales[0] } else { scales[i + 1] };
+            let out_layout = layout_at(k[i + 1], out_scale);
+            let step = if i == 7 {
+                module.glwe_mul_relinearize_tmp_bytes(res, in_size, in_size, k[i].into(), tsk)
+            } else {
+                module.glwe_mul_relinearize_tmp_bytes(&out_layout, in_size, in_size, k[i].into(), tsk)
+            };
+            max_step = max_step.max(step);
+        }
+        let x_copy = if k[0] > ct.max_k().as_usize() { ct_bytes(k[0]) } else { 0 };
+        return working + x_copy + max_step;
+    }
     let work_k = ct.k().as_usize().max(ct.log_budget() + params.plan.f_mod_log_delta);
     let work = EvalModWorkCtInfos {
         n: ct.n(),

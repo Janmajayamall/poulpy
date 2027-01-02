@@ -531,7 +531,7 @@ impl<BE: Backend, Rg: Ring> GGLWEAtBackendRef<BE, Rg> for GGLWE<BE::OwnedBuf, BE
     }
 }
 
-pub(crate) fn gglwe_at_backend_ref_from_ref<'a, 'b, BE: Backend, Rg: Ring>(
+pub fn gglwe_at_backend_ref_from_ref<'a, 'b, BE: Backend, Rg: Ring>(
     gglwe: &'a GGLWE<BE::BufRef<'b>, BE::ZnxWord, Rg>,
     row: usize,
     col: usize,

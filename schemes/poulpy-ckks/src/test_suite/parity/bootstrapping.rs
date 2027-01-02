@@ -416,6 +416,9 @@ fn keys_layout(
             dense_to_sparse: (*d2s).into(),
             sparse_to_dense: first.is_none().then(|| (*s2d).into()),
         }),
+        direct_s2c_stages: Vec::new(),
+        grouped_first_factor_batch: false,
+        fused_ci_conversion: None,
     }
 }
 
@@ -433,12 +436,13 @@ pub struct FirstFactorCase<BE: Backend> {
 /// `ckks_mod_raise` and is only suitable for testing that step.
 pub fn first_factor_case<BE>(module: &Module<BE>, base2k: usize, groups: usize) -> FirstFactorCase<BE>
 where
-    BE: Backend,
+    BE: Backend + crate::oep::CKKSEncodingImpl<f64, Standard>,
     Module<BE>: CKKSDFTMatrixPreparedFactory<BE>
         + CKKSDFTOps<BE>
         + CKKSDFTMatrixOps<BE, f64>
         + CKKSEncodingOps<BE, f64>
-        + crate::api::CKKSRightOperandPreparedFactory<BE>,
+        + crate::api::CKKSRightOperandPreparedFactory<BE>
+        + poulpy_core::GLWEDirectLinear<BE>,
     Module<BE>: CKKSEncodingOps<BE, f64, ConjugateInvariant>,
     CKKSPlaintextOwned<BE>: GLWEToBackendRef<BE> + CKKSCtBounds + GLWEDiagonalProd<BE> + LWEInfos,
 {
@@ -553,7 +557,7 @@ fn fixture_case<BE, F>(
     (pipeline, encapsulate, eval_round, slots, functional): CaseShape,
 ) -> Case<BE, F>
 where
-    BE: Backend<ZnxWord = i64> + CKKSBootstrappingImpl + HostStaged,
+    BE: Backend<ZnxWord = i64> + CKKSBootstrappingImpl + crate::oep::CKKSEncodingImpl<f64, Standard> + HostStaged,
     F: CKKSEncodingScalar,
     Module<BE>: CKKSDFTMatrixPreparedFactory<BE>
         + CKKSDFTOps<BE>
@@ -674,7 +678,7 @@ where
 /// through the module, each on exactly its query.
 pub fn run_bootstrap<BE, F>(params: CKKSTestParams, module: &Module<BE>) -> Vec<Outcome>
 where
-    BE: Backend<ZnxWord = i64> + CKKSBootstrappingImpl + HostStaged,
+    BE: Backend<ZnxWord = i64> + CKKSBootstrappingImpl + crate::oep::CKKSEncodingImpl<f64, Standard> + HostStaged,
     F: CKKSEncodingScalar,
     Module<BE>: CKKSDFTMatrixPreparedFactory<BE>
         + CKKSDFTOps<BE>
@@ -703,7 +707,7 @@ where
 /// rank-2 input on a zero-byte arena: the refusals of their entry checks, each output left unchanged.
 pub fn run_refused_bootstraps<BE, F>(params: CKKSTestParams, module: &Module<BE>) -> [crate::CKKSError; 2]
 where
-    BE: Backend<ZnxWord = i64> + CKKSBootstrappingImpl + HostStaged,
+    BE: Backend<ZnxWord = i64> + CKKSBootstrappingImpl + crate::oep::CKKSEncodingImpl<f64, Standard> + HostStaged,
     F: CKKSEncodingScalar,
     Module<BE>: CKKSDFTMatrixPreparedFactory<BE>
         + CKKSDFTOps<BE>
@@ -753,7 +757,7 @@ where
 
 fn run_bootstrap_cases<BE, F>(params: CKKSTestParams, module: &Module<BE>) -> (Vec<Outcome>, Vec<Steps>)
 where
-    BE: Backend<ZnxWord = i64> + CKKSBootstrappingImpl + HostStaged,
+    BE: Backend<ZnxWord = i64> + CKKSBootstrappingImpl + crate::oep::CKKSEncodingImpl<f64, Standard> + HostStaged,
     F: CKKSEncodingScalar,
     Module<BE>: CKKSDFTMatrixPreparedFactory<BE>
         + CKKSDFTOps<BE>
@@ -830,7 +834,10 @@ pub fn replicated_bootstrap_case<BE, F>(
     (factored, first_factor_on_raise, packed, slots, functional): (bool, bool, bool, SlotsKind, bool),
 ) -> ReplicatedBootstrapCase<BE, F>
 where
-    BE: Backend<ZnxWord = i64> + HostStaged,
+    BE: Backend<ZnxWord = i64>
+        + crate::oep::CKKSEncodingImpl<f64, Standard>
+        + poulpy_core::oep::GLWEDirectLinearImpl
+        + HostStaged,
     F: CKKSEncodingScalar,
     Module<BE>: CKKSDFTMatrixPreparedFactory<BE>
         + CKKSDFTOps<BE>
@@ -1129,7 +1136,7 @@ where
 /// the steps on the full ring, with a plaintext gap or with a secret-only gap, with and without a mask.
 fn run_coeffs_mask<BE, F>(params: CKKSTestParams, module: &Module<BE>) -> Vec<Outcome>
 where
-    BE: Backend<ZnxWord = i64> + CKKSBootstrappingImpl + HostStaged,
+    BE: Backend<ZnxWord = i64> + CKKSBootstrappingImpl + crate::oep::CKKSEncodingImpl<f64, Standard> + HostStaged,
     F: CKKSEncodingScalar + DftScalar + Sync,
     Module<BE>: CKKSDFTMatrixPreparedFactory<BE>
         + CKKSDFTOps<BE>
@@ -1282,8 +1289,8 @@ where
 /// guarded scratch budget.
 pub fn test_bootstrapping_parity<BR, BT, F>(params: CKKSTestParams, module_ref: &Module<BR>, module_test: &Module<BT>)
 where
-    BR: Backend<ZnxWord = i64> + CKKSBootstrappingImpl + HostStaged,
-    BT: Backend<ZnxWord = i64> + CKKSBootstrappingImpl + HostStaged,
+    BR: Backend<ZnxWord = i64> + CKKSBootstrappingImpl + crate::oep::CKKSEncodingImpl<f64, Standard> + HostStaged,
+    BT: Backend<ZnxWord = i64> + CKKSBootstrappingImpl + crate::oep::CKKSEncodingImpl<f64, Standard> + HostStaged,
     F: CKKSEncodingScalar + DftScalar + Sync,
     Module<BR>: CKKSDFTMatrixPreparedFactory<BR>
         + CKKSDFTOps<BR>

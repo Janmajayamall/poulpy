@@ -3,10 +3,14 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, ensure};
-use poulpy_core::layouts::{Base2K, Degree, GGLWELayout, GLWESwitchingKeyLayout, Rank, TorusPrecision};
+use poulpy_core::layouts::{
+    Base2K, Degree, GGLWELayout, GLWEDirectLinearStageLayout, GLWESwitchingKeyLayout, Rank, TorusPrecision, galois_at,
+};
 
 use crate::{
-    layouts::{BootstrappingKeysLayout, BootstrappingPlan, EncapsulationKeysLayout},
+    layouts::{
+        BootstrappingKeysLayout, BootstrappingPlan, CIConversion, EncapsulationKeysLayout, EvalModRing, FusedCIConversionLayout,
+    },
     presets::first_factor::first_factor_work,
 };
 
@@ -107,6 +111,62 @@ impl BootstrappingKeyPolicy {
         };
         let conversion_key = |k| wide.key_layout("conversion", k, wide.fewest_rows_k_digit(k, dense), dense);
 
+        let direct_s2c_stages = if plan.s2c_direct() {
+            let order = 1i64 << (self.log_n + 1);
+            let stage_widths = plan.stage_widths().direct_s2c_stage_widths(input_k);
+            let galois_per_stage = plan.slots_to_coeffs().diagonal_galois(self.log_n);
+            stage_widths
+                .into_iter()
+                .zip(galois_per_stage)
+                .enumerate()
+                .map(|(stage, ((in_k, out_k), galois_list))| {
+                    let input_limbs = in_k.div_ceil(self.base2k);
+                    let rows = galois_list.len();
+                    let log_rows_half = rows.next_power_of_two().ilog2() as usize / 2;
+                    let key_limbs = input_limbs + (out_k + self.log_n.div_ceil(2) + log_rows_half + 4).div_ceil(self.base2k);
+                    let key_bits = key_limbs * self.base2k;
+                    ensure!(
+                        key_bits <= dense,
+                        "direct S2C stage {stage}: key width {key_bits} exceeds dense modulus bound {dense}"
+                    );
+                    Ok(GLWEDirectLinearStageLayout {
+                        n: Degree(1 << self.log_n),
+                        base2k: Base2K(self.base2k as u32),
+                        rank: Rank(self.rank as u32),
+                        input_limbs,
+                        key_limbs,
+                        galois_elements: galois_list.into_iter().map(|g| galois_at(g, order)).collect(),
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
+
+        let (conversion_keys, fused_ci_conversion) = match (plan.eval_mod_ring(), widths.conversion_keys) {
+            (
+                EvalModRing::ConjugateInvariant {
+                    pre: CIConversion::FusedButterfly {
+                        log_delta: pre_log_delta,
+                    },
+                    post,
+                },
+                Some((traced, embedded)),
+            ) => (
+                None,
+                Some(FusedCIConversionLayout {
+                    trace_key: conversion_key(traced)?.into(),
+                    embed_key: conversion_key(embedded)?.into(),
+                    pre_log_delta,
+                    post_log_delta: post.consumed_bits(),
+                    input_log_amplify: plan.input_log_amplify(),
+                    log_msg_ratio: plan.eval_mod().log_msg_ratio,
+                }),
+            ),
+            (_, Some((traced, embedded))) => (Some((conversion_key(traced)?.into(), conversion_key(embedded)?.into())), None),
+            (_, None) => (None, None),
+        };
+
         Ok(BootstrappingKeysLayout {
             rotation_keys,
             tensor_key: tensor_key.into(),
@@ -114,10 +174,10 @@ impl BootstrappingKeyPolicy {
             first_factor_key: first_factor_on_raise
                 .then(|| self.first_factor_key_layout(plan, log_modulus, bootstrap_k, dense))
                 .transpose()?,
-            conversion_keys: match widths.conversion_keys {
-                Some((traced, embedded)) => Some((conversion_key(traced)?.into(), conversion_key(embedded)?.into())),
-                None => None,
-            },
+            conversion_keys,
+            direct_s2c_stages,
+            grouped_first_factor_batch: plan.grouped_public_fft_raise(),
+            fused_ci_conversion,
         })
     }
 
@@ -196,6 +256,26 @@ impl BootstrappingKeyPolicy {
         bootstrap_k: usize,
         limit: usize,
     ) -> Result<GLWESwitchingKeyLayout> {
+        if plan.grouped_public_fft_raise() {
+            // Single-digit offset key ending at `bootstrap_k` with at least one complete
+            // auxiliary limb below the last live digit (`work_limbs = ceil(bootstrap_k / base2k) + 1`).
+            let offset = bootstrap_k
+                .checked_sub(self.base2k)
+                .context("grouped first-factor key: bootstrap_k < base2k")?;
+            let min_aux = self.base2k.max(self.log_n + 4);
+            let work_limbs = (bootstrap_k + min_aux)
+                .div_ceil(self.base2k)
+                .max(bootstrap_k.div_ceil(self.base2k) + 1);
+            let stored = work_limbs * self.base2k;
+            ensure!(
+                stored <= limit,
+                "grouped first-factor key: stored width {stored} exceeds modulus bound {limit}"
+            );
+            let mut k = self.key_layout("grouped first-factor", self.base2k, self.base2k, limit - offset)?;
+            k.k_offset = TorusPrecision(offset as u32);
+            k.k_aux = TorusPrecision((stored - bootstrap_k) as u32);
+            return Ok(k.into());
+        }
         let (work, _) = first_factor_work(self.base2k, bootstrap_k);
         let bits = plan.first_factor_raise_bits(self.base2k, self.log_n, bootstrap_k, log_modulus);
         let small = bits.div_ceil(self.base2k);

@@ -127,6 +127,18 @@ pub struct DFTPlan {
     /// The factors switch with the keys of power-of-two rotations only. Set via
     /// [`Self::with_power_of_two_keys`].
     pub(crate) power_of_two_keys: bool,
+    /// Use centered BSGS grouping (`LinearTransformationStrategy::BsgsCentered`) for factor matrices.
+    /// Set via [`Self::with_centered_groups`].
+    pub(crate) centered_groups: bool,
+    /// Drops the final 1-layer radix-2 butterfly (`fft_level == 1`, `rot == 1`) from the last
+    /// `Encode` factor when that butterfly is fused into the conjugate-invariant trace conversion.
+    pub(crate) drop_last_layer: bool,
+    /// Uses dyadic per-factor normalization on `Encode` (`s / (2 * 2^d_0)` on factor 0 and
+    /// `1 / 2^{eff_d_i}` on subsequent factors) instead of spreading `s / (2 * slots)` as a root.
+    pub(crate) dyadic_first_factor_scaling: bool,
+    /// Compilation only. Skips generating and encoding factor 0 when a grouped public-FFT raise
+    /// evaluates it directly.
+    pub(crate) skip_first_factor: bool,
     /// The factors of a replicated layout fit their giant steps to their diagonals. Set via [`Self::with_optimal_bsgs`].
     pub(crate) fitted_giant_steps: bool,
 }
@@ -324,6 +336,10 @@ impl DFTPlan {
             split_raise: false,
             projected_trace_levels: 0,
             power_of_two_keys: false,
+            centered_groups: false,
+            drop_last_layer: false,
+            dyadic_first_factor_scaling: false,
+            skip_first_factor: false,
             fitted_giant_steps: false,
         };
         plan.schedule.check("DFTPlan")?;
@@ -391,6 +407,22 @@ impl DFTPlan {
     /// ([`Self::with_power_of_two_keys`]).
     pub fn power_of_two_keys(&self) -> bool {
         self.power_of_two_keys
+    }
+
+    /// Enables or disables centered BSGS grouping
+    /// ([`LinearTransformationStrategy::BsgsCentered`](poulpy_core::layouts::LinearTransformationStrategy::BsgsCentered))
+    /// for factor matrices with `giant_step > 1`.
+    ///
+    /// When [`Self::with_power_of_two_keys`] is also enabled, power-of-two key evaluation takes precedence
+    /// and rounds non-power-of-two giant steps up to the next power of two dividing the slot count.
+    pub fn with_centered_groups(mut self, centered_groups: bool) -> Self {
+        self.centered_groups = centered_groups;
+        self
+    }
+
+    /// Whether factor matrices use centered BSGS grouping ([`Self::with_centered_groups`]).
+    pub fn centered_groups(&self) -> bool {
+        self.centered_groups
     }
 
     /// Runs the transform on `slot_layout`, the slot layout of [`Self::coeffs_meta`], [`SlotLayout::Full`] by default.
@@ -594,7 +626,11 @@ impl DFTPlan {
     /// factor reads one key per diagonal either way.
     pub(crate) fn factor_strategy(&self, giant_step: usize) -> LinearTransformationStrategy {
         if self.power_of_two_keys && giant_step > 1 {
-            LinearTransformationStrategy::BsgsPowersOfTwo { giant_step }
+            let max_step = 1usize << self.log_slots();
+            let step = giant_step.next_power_of_two().min(max_step);
+            LinearTransformationStrategy::BsgsPowersOfTwo { giant_step: step }
+        } else if self.centered_groups && giant_step > 1 {
+            LinearTransformationStrategy::BsgsCentered { giant_step }
         } else {
             LinearTransformationStrategy::Bsgs { giant_step }
         }
@@ -797,7 +833,12 @@ impl DFTPlan {
                 BTreeMap::from([(0, 1)])
             };
             let mut level = fft_level;
-            for _ in 0..m {
+            let eff_m = if self.drop_last_layer && i + 1 == self.num_factors() {
+                m.saturating_sub(1)
+            } else {
+                m
+            };
+            for _ in 0..eff_m {
                 let rot = dft_layer_rotation(self.kind, self.bit_reversed, level, log_slots, mask);
                 let layer_period = dft_layer_period(self.bit_reversed, rot, slots as usize);
                 let mut next: BTreeMap<i64, usize> = BTreeMap::new();

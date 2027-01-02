@@ -52,6 +52,28 @@ pub trait PackedNtt4x30Base<Rg: Ring = Standard>: PackedWord + HalVecZnxDftImpl<
     /// Inverse transform of the limb `slot` into coefficients that take its place.
     fn idft_limb_compact<E: TaskExecutor>(module: &Module<Self>, n: usize, slot: &mut [u32], tmp: &mut [u64]);
 
+    /// Optional fused `vec_znx_idft_normalize` fast path (called when `witness` is `None`).
+    ///
+    /// Returns `true` if handled, or `false` to fall back to [`Self::idft_limb_compact`] plus big normalization.
+    fn try_idft_normalize_fast<BE: PackedWord, E: TaskExecutor>(
+        _base: &Module<Self>,
+        _res: &mut poulpy_hal::layouts::VecZnxBackendMut<'_, BE, Rg>,
+        _res_base2k: usize,
+        _res_k: usize,
+        _res_offset: i64,
+        _res_col: usize,
+        _a: &mut VecZnxDftBackendMut<'_, BE, Rg>,
+        _a_col: usize,
+        _a_base2k: usize,
+        _addend: Option<(&VecZnxBackendRef<'_, BE, Rg>, usize)>,
+    ) -> bool
+    where
+        for<'a> BE::BufRef<'a>: HostDataRef,
+        for<'a> BE::BufMut<'a>: HostDataMut,
+    {
+        false
+    }
+
     /// Scratch (in bytes) of the vector-matrix products, per worker.
     fn vmp_apply_tmp_bytes(a_size: usize, b_rows: usize, b_cols_in: usize) -> usize;
 
@@ -289,7 +311,7 @@ macro_rules! rayon_forward_i128_big {
 #[doc(hidden)]
 #[macro_export]
 macro_rules! impl_packed_ntt4x30_base {
-    ($backend:ident, $ring:ty, $drivers:ident $(, $sum:ident)?) => {
+    ($backend:ident, $ring:ty, $drivers:ident $(, $sum:ident $(, $idft_norm:ident)?)?) => {
         #[allow(clippy::too_many_arguments)]
         impl $crate::ntt4x30::PackedNtt4x30Base<$ring> for $backend {
             $(
@@ -307,6 +329,31 @@ macro_rules! impl_packed_ntt4x30_base {
             {
                 $drivers::$sum::<$ring, BE, E>(base, module, cnv_offset, res, res_col, terms, tmp)
             }
+            $(
+            fn try_idft_normalize_fast<
+                BE: $crate::ntt4x30::PackedWord,
+                E: $crate::__private::poulpy_hal::execution::TaskExecutor,
+            >(
+                base: &$crate::__private::poulpy_hal::layouts::Module<Self>,
+                res: &mut $crate::__private::poulpy_hal::layouts::VecZnxBackendMut<'_, BE, $ring>,
+                res_base2k: usize,
+                res_k: usize,
+                res_offset: i64,
+                res_col: usize,
+                a: &mut $crate::__private::poulpy_hal::layouts::VecZnxDftBackendMut<'_, BE, $ring>,
+                a_col: usize,
+                a_base2k: usize,
+                addend: Option<(&$crate::__private::poulpy_hal::layouts::VecZnxBackendRef<'_, BE, $ring>, usize)>,
+            ) -> bool
+            where
+                for<'a> BE::BufRef<'a>: $crate::__private::poulpy_hal::layouts::HostDataRef,
+                for<'a> BE::BufMut<'a>: $crate::__private::poulpy_hal::layouts::HostDataMut,
+            {
+                $drivers::$idft_norm::<$ring, BE, E>(
+                    base, res, res_base2k, res_k, res_offset, res_col, a, a_col, a_base2k, addend,
+                )
+            }
+            )?
             )?
             fn idft_tmp_words(n: usize) -> usize {
                 $drivers::idft_tmp_words(n)
@@ -1589,6 +1636,38 @@ where
             <Self as HalVecZnxDftImpl<Rg>>::vec_znx_idft_normalize_tmp_bytes,
             <Self as HalVecZnxDftImpl<Rg>>::vec_znx_idft_normalize_carry_tmp_bytes, scratch,
         );
+        if witness.is_none() {
+            let handled = if RayonTaskExecutor::should_serialize_inner() {
+                <$base as $crate::ntt4x30::PackedNtt4x30Base<Rg>>::try_idft_normalize_fast::<Self, SerialTaskExecutor>(
+                    base_module(module),
+                    res,
+                    res_base2k,
+                    res_k,
+                    res_offset,
+                    res_col,
+                    a,
+                    a_col,
+                    a_base2k,
+                    addend,
+                )
+            } else {
+                <$base as $crate::ntt4x30::PackedNtt4x30Base<Rg>>::try_idft_normalize_fast::<Self, RayonTaskExecutor>(
+                    base_module(module),
+                    res,
+                    res_base2k,
+                    res_k,
+                    res_offset,
+                    res_col,
+                    a,
+                    a_col,
+                    a_base2k,
+                    addend,
+                )
+            };
+            if handled {
+                return;
+            }
+        }
         let n = a.n();
         let cols = a.cols();
         let size = a.size();

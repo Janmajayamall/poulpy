@@ -27,8 +27,8 @@ use poulpy_hal::layouts::{ConjugateInvariant, Data, Ring, Standard, ZnxWord};
 use poulpy_hal::{
     api::{ModuleNew, ModuleSynchronize, ScratchOwnedAlloc, ScratchOwnedBorrow, VecZnxAutomorphism, VecZnxSwitchRing},
     layouts::{
-        Backend, CopyFromHost, CopyToHost, CyclotomicOrder, DataView, HostBytesBackend, HostDataMut, HostDataRef, HostStaged,
-        MaxBase2k, Module, ReaderFrom, ScratchArena, ScratchOwned, WriterTo,
+        Backend, CopyFromHost, CopyToHost, CyclotomicOrder, DataView, DataViewMut, HostBytesBackend, HostDataMut, HostDataRef,
+        HostStaged, MaxBase2k, Module, ReaderFrom, ScratchArena, ScratchOwned, WriterTo,
     },
     source::Source,
 };
@@ -117,6 +117,9 @@ pub trait PresetRunModule<BE: Backend>:
     + GLWEAutomorphismKeyPreparedFactory<BE>
     + GLWETensorKeyPreparedFactory<BE>
     + GLWESwitchingKeyPreparedFactory<BE>
+    + poulpy_core::GLWEDirectLinear<BE>
+    + poulpy_core::GLWEKeyswitchBatch<BE>
+    + poulpy_core::GLWECIWeightedConversion<BE>
     + crate::api::CKKSRightOperandPreparedFactory<BE>
 {
 }
@@ -134,6 +137,9 @@ impl<BE: Backend, M> PresetRunModule<BE> for M where
         + GLWEAutomorphismKeyPreparedFactory<BE>
         + GLWETensorKeyPreparedFactory<BE>
         + GLWESwitchingKeyPreparedFactory<BE>
+        + poulpy_core::GLWEDirectLinear<BE>
+        + poulpy_core::GLWEKeyswitchBatch<BE>
+        + poulpy_core::GLWECIWeightedConversion<BE>
         + crate::api::CKKSRightOperandPreparedFactory<BE>
 {
 }
@@ -174,7 +180,7 @@ pub struct BootstrappingPresetRun<BE: Backend, BC: Backend = BE> {
 
 impl<BE, BC> BootstrappingPresetRun<BE, BC>
 where
-    BE: Backend<ZnxWord = i64> + HostStaged + 'static,
+    BE: Backend<ZnxWord = i64> + crate::oep::CKKSEncodingImpl<f64, Standard> + HostStaged + 'static,
     BC: TestContextBackend,
     Module<BE>: CKKSDFTMatrixPreparedFactory<BE> + PresetRunModule<BE>,
     Module<BC>: TestContextModule<BC> + CKKSEncodingOps<BC, f64>,
@@ -321,6 +327,23 @@ where
         if let Some((trace, embed)) = &keys.conversion_keys {
             roundtrip(trace, module.glwe_ci_trace_key_alloc_from_infos(trace));
             roundtrip(embed, module.glwe_ci_embed_key_alloc_from_infos(embed));
+        }
+        for stage in &keys.direct_s2c_stages {
+            roundtrip(
+                stage,
+                poulpy_core::layouts::GLWEDirectLinearStage::alloc_backend::<BC>(stage.layout()),
+            );
+        }
+        if let Some(fused) = &keys.fused_ci_conversion {
+            let restored = crate::layouts::FusedCIConversionKeys {
+                trace_keys: std::array::from_fn(|i| module.glwe_ci_trace_key_alloc_from_infos(&fused.trace_keys[i])),
+                embed_key: module.glwe_ci_embed_key_alloc_from_infos(&fused.embed_key),
+                pre_log_delta: fused.pre_log_delta,
+                post_log_delta: fused.post_log_delta,
+                input_log_amplify: fused.input_log_amplify,
+                log_msg_ratio: fused.log_msg_ratio,
+            };
+            roundtrip(fused, restored);
         }
     }
 
@@ -567,7 +590,7 @@ where
 /// keys and ciphertexts come from the client backend `BC`.
 pub fn bootstrapping_presets_meet_precision_with_client<BE, BC>()
 where
-    BE: Backend<ZnxWord = i64> + HostStaged + MaxBase2k + 'static,
+    BE: Backend<ZnxWord = i64> + crate::oep::CKKSEncodingImpl<f64, Standard> + HostStaged + MaxBase2k + 'static,
     BC: TestContextBackend,
     Module<BE>: CKKSDFTMatrixPreparedFactory<BE> + PresetRunModule<BE> + CKKSDFTOps<BE> + GLWECIKeyPreparedFactory<BE>,
     Module<BE>: CKKSEncodingOps<BE, f64, ConjugateInvariant> + GLWETensorKeyPreparedFactory<BE, ConjugateInvariant>,
@@ -727,7 +750,7 @@ pub fn replicated_presets(fixture_base2k: usize) -> Vec<BootstrappingPreset> {
 /// slow, so backends register this as an ignored test, on the NTT types whose radix takes the presets' 52 bits.
 pub fn test_ckks_bootstrap_replicated_presets_with_client<BE, BC>(fixture_base2k: usize)
 where
-    BE: Backend<ZnxWord = i64> + HostStaged + 'static,
+    BE: Backend<ZnxWord = i64> + crate::oep::CKKSEncodingImpl<f64, Standard> + HostStaged + 'static,
     BC: TestContextBackend,
     Module<BE>: CKKSDFTMatrixPreparedFactory<BE> + PresetRunModule<BE> + CKKSDFTOps<BE> + GLWECIKeyPreparedFactory<BE>,
     Module<BE>: CKKSEncodingOps<BE, f64, ConjugateInvariant> + GLWETensorKeyPreparedFactory<BE, ConjugateInvariant>,
@@ -931,7 +954,7 @@ where
 /// replicated preset on a replicated one, for a backend that records its bootstrap.
 pub fn small_preset_run_with_client<BE, BC>(slot_layout: SlotLayout) -> BootstrappingPresetRun<BE, BC>
 where
-    BE: Backend<ZnxWord = i64> + HostStaged + MaxBase2k + 'static,
+    BE: Backend<ZnxWord = i64> + crate::oep::CKKSEncodingImpl<f64, Standard> + HostStaged + MaxBase2k + 'static,
     BC: TestContextBackend,
     Module<BE>: CKKSDFTMatrixPreparedFactory<BE> + PresetRunModule<BE> + CKKSDFTOps<BE> + GLWECIKeyPreparedFactory<BE>,
     Module<BE>: CKKSEncodingOps<BE, f64, ConjugateInvariant> + GLWETensorKeyPreparedFactory<BE, ConjugateInvariant>,
@@ -960,7 +983,7 @@ where
 /// key and the ciphertexts both ways between two backends.
 pub fn small_s2c_preset_meets_precision_with_client<BE, BC>()
 where
-    BE: Backend<ZnxWord = i64> + HostStaged + MaxBase2k + 'static,
+    BE: Backend<ZnxWord = i64> + crate::oep::CKKSEncodingImpl<f64, Standard> + HostStaged + MaxBase2k + 'static,
     BC: TestContextBackend,
     Module<BE>: CKKSDFTMatrixPreparedFactory<BE> + PresetRunModule<BE> + CKKSDFTOps<BE> + GLWECIKeyPreparedFactory<BE>,
     Module<BE>: CKKSEncodingOps<BE, f64, ConjugateInvariant> + GLWETensorKeyPreparedFactory<BE, ConjugateInvariant>,
@@ -1128,6 +1151,7 @@ pub trait KeyOwnerModule<BE: Backend>:
     + ModuleCoreAlloc<OwnedBuf = BE::OwnedBuf, ZnxWord = BE::ZnxWord>
     + CyclotomicOrder
     + CKKSAllOpsTmpBytes<BE>
+    + CKKSEncodingOps<BE, f64>
     + GLWESecretSampling<BE>
     + GLWESecretSampling<BE, ConjugateInvariant>
     + GLWEAutomorphismKeyEncryptSk<BE>
@@ -1135,6 +1159,9 @@ pub trait KeyOwnerModule<BE: Backend>:
     + GLWETensorKeyEncryptSk<BE, ConjugateInvariant>
     + GLWESwitchingKeyEncryptSk<BE>
     + GLWECIKeyEncryptSk<BE>
+    + poulpy_core::GLWEDirectLinear<BE>
+    + poulpy_core::GLWEKeyswitchBatch<BE>
+    + poulpy_core::GLWECIWeightedConversion<BE>
     + VecZnxAutomorphism<BE>
     + VecZnxSwitchRing<BE>
     + GLWEAutomorphismKeyPreparedFactory<BE>
@@ -1150,6 +1177,7 @@ impl<BE: Backend, M> KeyOwnerModule<BE> for M where
         + ModuleCoreAlloc<OwnedBuf = BE::OwnedBuf, ZnxWord = BE::ZnxWord>
         + CyclotomicOrder
         + CKKSAllOpsTmpBytes<BE>
+        + CKKSEncodingOps<BE, f64>
         + GLWESecretSampling<BE>
         + GLWESecretSampling<BE, ConjugateInvariant>
         + GLWEAutomorphismKeyEncryptSk<BE>
@@ -1157,6 +1185,9 @@ impl<BE: Backend, M> KeyOwnerModule<BE> for M where
         + GLWETensorKeyEncryptSk<BE, ConjugateInvariant>
         + GLWESwitchingKeyEncryptSk<BE>
         + GLWECIKeyEncryptSk<BE>
+        + poulpy_core::GLWEDirectLinear<BE>
+        + poulpy_core::GLWEKeyswitchBatch<BE>
+        + poulpy_core::GLWECIWeightedConversion<BE>
         + VecZnxAutomorphism<BE>
         + VecZnxSwitchRing<BE>
         + GLWEAutomorphismKeyPreparedFactory<BE>
@@ -1175,12 +1206,12 @@ impl<BE: Backend, M> KeyOwnerModule<BE> for M where
 /// keep to its storage.
 pub fn test_bootstrapping_keys_parity<BR, BT>(mut observe: impl FnMut(&str, &mut dyn FnMut()))
 where
-    BR: HostStaged + Backend<OwnedBuf: HostDataRef + HostDataMut>,
-    BT: HostStaged,
+    BR: HostStaged + crate::oep::CKKSEncodingImpl<f64, Standard> + Backend<OwnedBuf: HostDataRef + HostDataMut>,
+    BT: HostStaged + crate::oep::CKKSEncodingImpl<f64, Standard>,
     Module<BR>: KeyOwnerModule<BR>,
     Module<BT>: KeyOwnerModule<BT>,
 {
-    fn generate<BE: Backend<ZnxWord = i64>>(
+    fn generate<BE: Backend<ZnxWord = i64> + crate::oep::CKKSEncodingImpl<f64, Standard>>(
         module: &Module<BE>,
         preset: &BootstrappingPreset,
         scratch: &mut ScratchArena<'_, BE>,
@@ -1255,6 +1286,18 @@ where
     if let (Some(from), Some(to)) = (&from.conversion_keys, &mut to.conversion_keys) {
         from.0.transfer_into(&mut to.0);
         from.1.transfer_into(&mut to.1);
+    }
+    for (src, dst) in from.direct_s2c_stages.iter().zip(&mut to.direct_s2c_stages) {
+        let len = src.data().data().len_bytes();
+        let mut bytes = vec![0u8; len];
+        src.data().data().copy_to_host(&mut bytes);
+        dst.data_mut().data_mut().copy_from_host(&bytes);
+    }
+    if let (Some(from), Some(to)) = (&from.fused_ci_conversion, &mut to.fused_ci_conversion) {
+        for (src, dst) in from.trace_keys.iter().zip(&mut to.trace_keys) {
+            src.transfer_into(dst);
+        }
+        from.embed_key.transfer_into(&mut to.embed_key);
     }
 }
 
@@ -1468,6 +1511,18 @@ fn assert_same_keys<D: HostDataRef, W: ZnxWord>(
         "{label}: first-factor keys"
     );
     assert!(read.conversion_keys == written.conversion_keys, "{label}: conversion keys");
+    assert!(
+        read.direct_s2c_stages == written.direct_s2c_stages,
+        "{label}: direct S2C stages"
+    );
+    assert_eq!(
+        read.grouped_first_factor_batch, written.grouped_first_factor_batch,
+        "{label}: grouped first-factor batch flag"
+    );
+    assert!(
+        read.fused_ci_conversion == written.fused_ci_conversion,
+        "{label}: fused CI conversion keys"
+    );
 }
 
 /// `layout` without its last rotation key, and with the keyless identity added.
@@ -1517,7 +1572,9 @@ fn compiled_key_rotations<BE: Backend, F>(
     if let Some(bypass) = context.coeffs_to_slots_bypass() {
         elements.extend(bypass.galois_elements(cyclotomic_order));
     }
-    elements.extend(context.slots_to_coeffs().galois_elements(cyclotomic_order));
+    if !context.s2c_direct() {
+        elements.extend(context.slots_to_coeffs().galois_elements(cyclotomic_order));
+    }
     if let Some([even, odd]) = context.eval_mod_ci().and_then(|ci| ci.pre().folded()) {
         elements.extend(even.galois_elements(cyclotomic_order));
         elements.extend(odd.galois_elements(cyclotomic_order));
@@ -1525,10 +1582,16 @@ fn compiled_key_rotations<BE: Backend, F>(
     if context.eval_mod_ring() == EvalModRing::Standard {
         elements.insert(-1);
     }
-    let mut first_factor: Vec<i64> = context
-        .coeffs_to_slots_first_factor()
-        .map(|factor| factor.groups().map(|group| group[0].galois).collect())
-        .unwrap_or_default();
+    let mut first_factor: Vec<i64> = if let Some(factor) = context.coeffs_to_slots_first_factor() {
+        factor.groups().map(|group| group[0].galois).collect()
+    } else if let Some(grouped) = context.mod_raise().grouped_public_fft_plan() {
+        let step = (grouped.n() >> (grouped.first_factor_depth() + 1)) as i64;
+        (0..grouped.num_rows())
+            .map(|i| poulpy_core::layouts::galois_of_rotation(i as i64 * step))
+            .collect()
+    } else {
+        Vec::new()
+    };
     first_factor.sort_unstable();
     (elements.into_iter().collect(), first_factor)
 }
@@ -3004,13 +3067,14 @@ pub(crate) fn compile_context<BE, F>(
     plan: &BootstrappingPlan,
 ) -> BootstrappingContextPrepared<BE, F>
 where
-    BE: Backend,
+    BE: Backend + crate::oep::CKKSEncodingImpl<f64, Standard>,
     F: CKKSEncodingScalar,
     Module<BE>: CKKSDFTMatrixPreparedFactory<BE>
         + CKKSDFTOps<BE>
         + CKKSDFTMatrixOps<BE, F>
         + CKKSEncodingOps<BE, F>
-        + crate::api::CKKSRightOperandPreparedFactory<BE>,
+        + crate::api::CKKSRightOperandPreparedFactory<BE>
+        + poulpy_core::GLWEDirectLinear<BE>,
     Module<BE>: CKKSEncodingOps<BE, F, ConjugateInvariant>,
     CKKSPlaintextOwned<BE>: GLWEToBackendRef<BE> + CKKSCtBounds + GLWEDiagonalProd<BE> + LWEInfos,
 {

@@ -263,7 +263,9 @@ pub(crate) fn assert_fits(layout: &BlasMatVecOperandLayout) {
     );
     match layout.strategy {
         LinearTransformationStrategy::Direct => {}
-        LinearTransformationStrategy::Bsgs { giant_step } => assert!(giant_step > 0, "the operand's BSGS giant step is zero"),
+        LinearTransformationStrategy::Bsgs { giant_step } | LinearTransformationStrategy::BsgsCentered { giant_step } => {
+            assert!(giant_step > 0, "the operand's BSGS giant step is zero")
+        }
         LinearTransformationStrategy::BsgsPowersOfTwo { .. } => {
             panic!("the operand's schedule takes a key per rotation: Direct or Bsgs")
         }
