@@ -26,10 +26,13 @@
 
 pub(crate) mod arithmetic_avx;
 mod center;
+pub(crate) mod ci_weighted;
 mod conjugate_invariant;
 pub(crate) mod convolution;
+pub(crate) mod direct_linear;
 mod dot;
 mod fused;
+pub(crate) mod keyswitch_batch;
 pub(crate) mod mat_vec_avx;
 mod module;
 use module::{packed_table, split_tables};
@@ -41,10 +44,13 @@ mod split;
 pub(crate) mod square;
 mod standard;
 pub(crate) mod svp;
+pub(crate) mod tensor_fused;
 mod vec_znx_big;
 pub(crate) mod vec_znx_big_avx;
 pub(crate) mod vec_znx_dft;
 pub(crate) mod vmp;
+#[cfg(feature = "enable-ckks")]
+pub(crate) mod wide_c2s;
 mod znx;
 
 /// AVX2-accelerated NTT4x30 CPU backend for Poulpy HAL.

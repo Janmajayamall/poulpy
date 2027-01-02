@@ -42,8 +42,8 @@ use std::{
 
 use anyhow::Result;
 use poulpy_core::{
-    GGLWEBytesOf, GLWEAutomorphismKeyEncryptSk, GLWEBytesOf, GLWECIKeyEncryptSk, GLWESwitchingKeyEncryptSk,
-    GLWETensorKeyEncryptSk, ScratchArenaTakeGGLWE, ScratchArenaTakeGLWESecret,
+    GGLWEBytesOf, GLWEAutomorphismKeyEncryptSk, GLWEBytesOf, GLWECIKeyEncryptSk, GLWECIWeightedConversion, GLWEDirectLinear,
+    GLWEKeyswitchBatch, GLWESwitchingKeyEncryptSk, GLWETensorKeyEncryptSk, ScratchArenaTakeGGLWE, ScratchArenaTakeGLWESecret,
     api::{
         GLWEAutomorphismKeyPreparedFactory, GLWECIKeyPreparedFactory, GLWESwitchingKeyPreparedFactory,
         GLWETensorKeyPreparedFactory,
@@ -52,11 +52,14 @@ use poulpy_core::{
         BackendGLWESecret, Degree, GGLWEBackendRef, GGLWEInfos, GGLWELayout, GGLWEPreparedToBackendMut,
         GGLWEPreparedToBackendRef, GGLWEToBackendRef, GGLWEViewMut, GLWEAutomorphismKey, GLWEAutomorphismKeyAlloc,
         GLWEAutomorphismKeyLayout, GLWEAutomorphismKeyPrepared, GLWECIEmbedKey, GLWECIEmbedKeyAlloc, GLWECIEmbedKeyPrepared,
-        GLWECIKeyPrepared, GLWECITraceKey, GLWECITraceKeyAlloc, GLWECITraceKeyPrepared, GLWEInfos, GLWESecretBackendRef,
-        GLWESecretToBackendRef, GLWESwitchingKey, GLWESwitchingKeyAlloc, GLWESwitchingKeyDegrees, GLWESwitchingKeyDegreesMut,
-        GLWESwitchingKeyLayout, GLWESwitchingKeyPrepared, GLWETensorKey, GLWETensorKeyAlloc, GLWETensorKeyLayout,
-        GLWETensorKeyPrepared, GetAutomorphismKey, GetGaloisElement, GetTensorKey, LWEInfos, ModuleCoreAlloc, TorusPrecision,
-        check_automorphism_key_map, galois_at,
+        GLWECIKeyPrepared, GLWECITraceKey, GLWECITraceKeyAlloc, GLWECITraceKeyPrepared, GLWECIWeightedEmbedLayout,
+        GLWECIWeightedEmbedPrepared, GLWECIWeightedTraceLayout, GLWECIWeightedTracePrepared, GLWEDirectLinearStage,
+        GLWEDirectLinearStageBackendRef, GLWEDirectLinearStageLayout, GLWEDirectLinearStagePrepared, GLWEInfos,
+        GLWEKeyswitchBatchPrepared, GLWESecretBackendRef, GLWESecretToBackendRef, GLWESwitchingKey, GLWESwitchingKeyAlloc,
+        GLWESwitchingKeyDegrees, GLWESwitchingKeyDegreesMut, GLWESwitchingKeyLayout, GLWESwitchingKeyPrepared, GLWETensorKey,
+        GLWETensorKeyAlloc, GLWETensorKeyLayout, GLWETensorKeyPrepared, GLWEToBackendRef, GetAutomorphismKey, GetGaloisElement,
+        GetTensorKey, IntPolyInfos, LWEInfos, ModuleCoreAlloc, TorusPrecision, check_automorphism_key_map, galois_at,
+        galois_of_rotation, galois_rotation,
         prepared::{
             GLWEAutomorphismKeyPreparedBackendRef, GLWEAutomorphismKeyPreparedToBackendRef, GLWETensorKeyPreparedToBackendRef,
         },
@@ -65,21 +68,39 @@ use poulpy_core::{
     security::{Modulus, SecretDescription, ValidateSecurity},
 };
 use poulpy_hal::{
+    AlignedBuf, alloc_aligned,
     api::{VecZnxAutomorphism, VecZnxSwitchRing},
     layouts::{
-        Backend, ConjugateInvariant, CopyToHost, CyclotomicOrder, Data, HostDataMut, HostDataRef, Module, ReaderFrom,
-        ScratchArena, Standard, WriterTo, ZnxWord, scalar_znx_as_vec_znx_backend_mut_from_mut,
-        scalar_znx_as_vec_znx_backend_ref_from_ref,
+        Backend, ConjugateInvariant, CopyToHost, CyclotomicOrder, Data, DataView, HostDataMut, HostDataRef, MatZnx,
+        MatZnxToBackendRef, Module, ReaderFrom, ScalarZnx, ScalarZnxBackendRef, ScratchArena, Standard, VecZnx, WriterTo,
+        ZnxViewMut, ZnxWord, scalar_znx_as_vec_znx_backend_mut_from_mut, scalar_znx_as_vec_znx_backend_ref_from_ref,
     },
     source::Source,
 };
 
 use crate::{
     CKKSCompositionError,
-    layouts::{BootstrappingContextPrepared, BootstrappingPlan, EvalModRing},
+    api::{CKKSEncodingHostOps, CKKSEncodingOps},
+    layouts::{
+        BootstrappingContextPrepared, BootstrappingPlan, CIConversion, CKKSPlaintextOwned, DFTPlan, EvalModRing,
+        bootstrapping::{build_direct_s2c_diagonals, ci_post_gain, encode_ci_fused_trace_diagonal, encode_ci_post_plaintext},
+    },
+    oep::CKKSEncodingImpl,
 };
 use poulpy_core::api::{GLWESecretSampling, TransferInto};
 use poulpy_core::{Distribution, GetDistribution, GetDistributionMut};
+
+/// Prepared fused conjugate-invariant weighted trace and return-embedding key pair.
+pub type FusedCIConversionPrepared<BE> = (
+    GLWECIWeightedTracePrepared<<BE as Backend>::OwnedBuf, BE>,
+    GLWECIWeightedEmbedPrepared<<BE as Backend>::OwnedBuf, BE>,
+);
+
+/// Borrowed pair of prepared fused conjugate-invariant weighted trace and embedding keys.
+pub type FusedCIConversionPreparedRef<'a, BE> = (
+    &'a GLWECIWeightedTracePrepared<<BE as Backend>::OwnedBuf, BE>,
+    &'a GLWECIWeightedEmbedPrepared<<BE as Backend>::OwnedBuf, BE>,
+);
 
 /// Pipeline-facing access to the **prepared** keys of the linear stages of a CKKS
 /// bootstrap: the raise and the homomorphic transforms, which every bootstrap runs
@@ -120,6 +141,18 @@ pub trait BootstrappingLinearKeys<BE: Backend>: GetAutomorphismKey<BE> {
     fn keys_layout(&self) -> Option<&BootstrappingKeysLayout> {
         None
     }
+
+    /// Prepared direct weighted-key stages replacing `SlotsToCoeffs` rotation keys when
+    /// [`BootstrappingPlan::s2c_direct`] is enabled. `None` by default.
+    fn direct_s2c_stages(&self) -> Option<&[GLWEDirectLinearStagePrepared<BE::OwnedBuf, BE>]> {
+        None
+    }
+
+    /// Prepared single-digit batched first-factor switching keys when
+    /// [`BootstrappingPlan::grouped_public_fft_raise`] is enabled. `None` by default.
+    fn first_factor_batch(&self) -> Option<&GLWEKeyswitchBatchPrepared<BE::OwnedBuf, BE>> {
+        None
+    }
 }
 
 /// The prepared keys of a CKKS bootstrap: the [linear keys](BootstrappingLinearKeys) and
@@ -149,6 +182,106 @@ pub trait BootstrappingKeys<BE: Backend>: BootstrappingLinearKeys<BE> {
 
     /// Trace and embedding keys of degree `2N`, with EvalMod on the conjugate-invariant ring.
     fn conversion_keys(&self) -> Option<(&Self::TraceKey, &Self::EmbedKey)>;
+
+    /// Prepared fused conjugate-invariant weighted trace and embedding keys
+    /// ([`CIConversion::FusedButterfly`]). `None` by default.
+    fn fused_ci_conversion(&self) -> Option<FusedCIConversionPreparedRef<'_, BE>> {
+        None
+    }
+}
+
+/// Layout and deterministic diagonal parameters for fused conjugate-invariant conversions
+/// ([`CIConversion::FusedButterfly`]): three degree-`2N` trace keys (`shift = 0, +1, -1`) and
+/// one degree-`2N` return embedding key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FusedCIConversionLayout {
+    /// Layout of each of the 3 degree-`2N` trace keys.
+    pub trace_key: GLWESwitchingKeyLayout,
+    /// Layout of the degree-`2N` return embedding key.
+    pub embed_key: GLWESwitchingKeyLayout,
+    /// Scale exponent of the 3 fused final-butterfly trace diagonals `D_0, D_{+1}, D_{-1}`.
+    pub pre_log_delta: usize,
+    /// Scale exponent of the return plaintext `v`.
+    pub post_log_delta: usize,
+    /// Pre-S2C input amplification exponent (`0` for standard `2.0` gain).
+    pub input_log_amplify: usize,
+    /// EvalMod message ratio exponent (used with `input_log_amplify > 0`).
+    pub log_msg_ratio: usize,
+}
+
+/// Unprepared keys for fused conjugate-invariant conversions ([`CIConversion::FusedButterfly`]):
+/// three degree-`2N` trace keys (`shift = 0, +1, -1`) and one degree-`2N` return embedding key.
+pub struct FusedCIConversionKeys<D: Data, W: ZnxWord> {
+    /// Three trace keys encrypting `sk_dense`, `phi_5(sk_dense)`, and `phi_{5^-1}(sk_dense)` under `sk_ci`.
+    pub trace_keys: [GLWECITraceKey<D, W>; 3],
+    /// Return embedding key encrypting `sk_ci` under `sk_dense`.
+    pub embed_key: GLWECIEmbedKey<D, W>,
+    /// Deterministic diagonal and gain parameters baked into prepared storage.
+    pub pre_log_delta: usize,
+    pub post_log_delta: usize,
+    pub input_log_amplify: usize,
+    pub log_msg_ratio: usize,
+}
+
+impl<D: HostDataRef, W: ZnxWord> PartialEq for FusedCIConversionKeys<D, W> {
+    fn eq(&self, other: &Self) -> bool {
+        self.pre_log_delta == other.pre_log_delta
+            && self.post_log_delta == other.post_log_delta
+            && self.input_log_amplify == other.input_log_amplify
+            && self.log_msg_ratio == other.log_msg_ratio
+            && self.trace_keys[0] == other.trace_keys[0]
+            && self.trace_keys[1] == other.trace_keys[1]
+            && self.trace_keys[2] == other.trace_keys[2]
+            && self.embed_key == other.embed_key
+    }
+}
+
+impl<D: HostDataRef, W: ZnxWord> Eq for FusedCIConversionKeys<D, W> {}
+
+fn write_u64_le<Wr: Write>(writer: &mut Wr, val: u64) -> io::Result<()> {
+    writer.write_all(&val.to_le_bytes())
+}
+
+fn read_u64_le<R: Read>(reader: &mut R) -> io::Result<u64> {
+    let mut buf = [0u8; 8];
+    reader.read_exact(&mut buf)?;
+    Ok(u64::from_le_bytes(buf))
+}
+
+impl<D: HostDataRef, W: ZnxWord> WriterTo for FusedCIConversionKeys<D, W> {
+    fn write_to<Wr: Write>(&self, writer: &mut Wr) -> io::Result<()> {
+        write_u64_le(writer, self.pre_log_delta as u64)?;
+        write_u64_le(writer, self.post_log_delta as u64)?;
+        write_u64_le(writer, self.input_log_amplify as u64)?;
+        write_u64_le(writer, self.log_msg_ratio as u64)?;
+        for key in &self.trace_keys {
+            key.write_to(writer)?;
+        }
+        self.embed_key.write_to(writer)
+    }
+}
+
+impl<D: HostDataMut, W: ZnxWord> ReaderFrom for FusedCIConversionKeys<D, W> {
+    fn read_from<R: Read>(&mut self, reader: &mut R) -> io::Result<()> {
+        let pre_log_delta = read_u64_le(reader)? as usize;
+        let post_log_delta = read_u64_le(reader)? as usize;
+        let input_log_amplify = read_u64_le(reader)? as usize;
+        let log_msg_ratio = read_u64_le(reader)? as usize;
+        if pre_log_delta != self.pre_log_delta
+            || post_log_delta != self.post_log_delta
+            || input_log_amplify != self.input_log_amplify
+            || log_msg_ratio != self.log_msg_ratio
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "serialized FusedCIConversionKeys metadata does not match receiver",
+            ));
+        }
+        for key in &mut self.trace_keys {
+            key.read_from(reader)?;
+        }
+        self.embed_key.read_from(reader)
+    }
 }
 
 /// Switching keys for the same ephemeral secret and the gap used to sample it.
@@ -200,6 +333,12 @@ pub struct BootstrappingKeySet<D: Data, W: ZnxWord> {
     pub first_factor_keys: HashMap<i64, GLWESwitchingKey<D, W>>,
     /// Trace and embedding keys of degree `2N` with EvalMod on the conjugate-invariant ring.
     pub conversion_keys: Option<(GLWECITraceKey<D, W>, GLWECIEmbedKey<D, W>)>,
+    /// Unprepared direct weighted-key stages for `SlotsToCoeffs` (empty unless `s2c_direct`).
+    pub direct_s2c_stages: Vec<GLWEDirectLinearStage<D, W>>,
+    /// Whether `first_factor_keys` are prepared as a batched single-digit keyswitch table.
+    pub grouped_first_factor_batch: bool,
+    /// Unprepared fused conjugate-invariant conversion keys (`CIConversion::FusedButterfly`).
+    pub fused_ci_conversion: Option<FusedCIConversionKeys<D, W>>,
 }
 
 /// The **prepared** (preprocessed) bootstrapping keys, ready for the pipeline.
@@ -219,10 +358,20 @@ pub struct BootstrappingKeysPrepared<D: Data, BE: Backend> {
     /// Prepared switching keys and secret gap for sparse-secret encapsulation, when enabled.
     pub encapsulation_keys: Option<EncapsulationKeys<GLWESwitchingKeyPrepared<D, BE>>>,
     /// Prepared first-factor keys by the Galois element of their diagonal, possibly none.
+    /// Empty when `first_factor_batch` is `Some` (zero duplicate memory).
     /// Replacements must preserve the layout recorded at preparation.
     pub first_factor_keys: HashMap<i64, GLWESwitchingKeyPrepared<D, BE>>,
     /// Prepared trace and embedding keys, with EvalMod on the conjugate-invariant ring.
+    /// `None` when `fused_ci_conversion` is `Some` (zero duplicate memory).
     pub conversion_keys: Option<(GLWECITraceKeyPrepared<D, BE>, GLWECIEmbedKeyPrepared<D, BE>)>,
+    /// Prepared direct weighted-key stages for `SlotsToCoeffs` (empty unless `s2c_direct`).
+    pub direct_s2c_stages: Vec<GLWEDirectLinearStagePrepared<BE::OwnedBuf, BE>>,
+    /// Prepared single-digit batched first-factor switching keys (for grouped public-FFT raise).
+    pub first_factor_batch: Option<GLWEKeyswitchBatchPrepared<BE::OwnedBuf, BE>>,
+    /// Prepared fused conjugate-invariant weighted trace and embedding keys.
+    pub fused_ci_conversion: Option<FusedCIConversionPrepared<BE>>,
+    /// Deterministic metadata for `fused_ci_conversion`, recorded at preparation for `read_keys_layout`.
+    pub(crate) fused_ci_meta: Option<FusedCIConversionLayout>,
     /// The layouts of these keys, read once at preparation: every step checks its arena against them, and a key
     /// replaced later does not update them.
     pub(crate) keys_layout: Option<BootstrappingKeysLayout>,
@@ -246,6 +395,11 @@ where
             .map(|(&p, key)| (p, key.gglwe_layout().into()))
             .collect();
         let switching = |key: &GLWESwitchingKeyPrepared<D, BE>| GLWESwitchingKeyLayout::from(key.gglwe_layout());
+        let first_factor_key = self
+            .first_factor_batch
+            .as_ref()
+            .map(|b| *b.key_layout())
+            .or_else(|| self.first_factor_keys.values().next().map(switching));
         Some(BootstrappingKeysLayout {
             rotation_keys,
             tensor_key: tensor_key.into(),
@@ -253,11 +407,14 @@ where
                 dense_to_sparse: switching(&keys.dense_to_sparse),
                 sparse_to_dense: keys.sparse_to_dense.as_ref().map(switching),
             }),
-            first_factor_key: self.first_factor_keys.values().next().map(switching),
+            first_factor_key,
             conversion_keys: self
                 .conversion_keys
                 .as_ref()
                 .map(|(trace, embed)| (trace.gglwe_layout().into(), embed.gglwe_layout().into())),
+            direct_s2c_stages: self.direct_s2c_stages.iter().map(|s| s.layout().clone()).collect(),
+            grouped_first_factor_batch: self.first_factor_batch.is_some(),
+            fused_ci_conversion: self.fused_ci_meta,
         })
     }
 }
@@ -299,6 +456,14 @@ where
     fn keys_layout(&self) -> Option<&BootstrappingKeysLayout> {
         self.keys_layout.as_ref()
     }
+
+    fn direct_s2c_stages(&self) -> Option<&[GLWEDirectLinearStagePrepared<BE::OwnedBuf, BE>]> {
+        (!self.direct_s2c_stages.is_empty()).then_some(self.direct_s2c_stages.as_slice())
+    }
+
+    fn first_factor_batch(&self) -> Option<&GLWEKeyswitchBatchPrepared<BE::OwnedBuf, BE>> {
+        self.first_factor_batch.as_ref()
+    }
 }
 
 impl<D: Data, BE: Backend> BootstrappingKeys<BE> for BootstrappingKeysPrepared<D, BE>
@@ -326,16 +491,51 @@ where
     fn conversion_keys(&self) -> Option<(&Self::TraceKey, &Self::EmbedKey)> {
         self.conversion_keys.as_ref().map(|(trace, embed)| (trace, embed))
     }
+
+    fn fused_ci_conversion(&self) -> Option<FusedCIConversionPreparedRef<'_, BE>> {
+        self.fused_ci_conversion.as_ref().map(|(trace, embed)| (trace, embed))
+    }
 }
 
-impl<D: Data, W: ZnxWord> BootstrappingKeySet<D, W> {
-    /// The [secret gap](BootstrappingPlan::log_secret_gap) of the encapsulation keys, or zero without encapsulation.
-    pub fn log_secret_gap(&self) -> usize {
-        self.encapsulation_keys.as_ref().map_or(0, EncapsulationKeys::log_secret_gap)
+/// Decodes a `CKKSPlaintextOwned<BE>` into its exact signed `i64` integer polynomial (via host
+/// staging so device backends work identically) and passes it as a scratch-backed `ScalarZnx` to `f`.
+fn with_plaintext_int_poly<BE: Backend<ZnxWord = i64>>(
+    pt: &CKKSPlaintextOwned<BE>,
+    scratch: &mut ScratchArena<'_, BE>,
+    f: impl FnOnce(&ScalarZnxBackendRef<'_, BE, Standard>, &mut ScratchArena<'_, BE>),
+) {
+    let n = pt.n().as_usize();
+    let base2k = pt.base2k().as_usize();
+    let encoded_k = pt.encoded_k().as_usize();
+    let size = pt.size();
+    let pt_ref = GLWEToBackendRef::<BE, Standard>::to_backend_ref(pt);
+    let shape = pt_ref.data().shape();
+    let row_bytes = n * std::mem::size_of::<i64>();
+    let mut host_znx = VecZnx::<AlignedBuf, i64, Standard>::from_data(
+        alloc_aligned(VecZnx::<AlignedBuf, i64, Standard>::bytes_of(n, 1, size)),
+        n,
+        1,
+        size,
+    );
+    for limb in 0..size {
+        let off = shape.scalar_offset(0, limb) * std::mem::size_of::<i64>();
+        let view = BE::region_ref(pt_ref.data().data(), off, row_bytes);
+        BE::copy_view_to_host(&view, bytemuck::cast_slice_mut(host_znx.at_mut(0, limb)));
     }
+    let mut ints = vec![0i64; n];
+    host_znx.decode_vec_i64(base2k, 0, encoded_k, &mut ints);
+    scratch.scope(|scratch| {
+        let (mut region, mut rest) = scratch.take_region(BE::scalar_znx_bytes_of(n, 1));
+        BE::copy_host_to_view(&mut region, bytemuck::cast_slice(&ints));
+        let scalar_ref = ScalarZnx::<BE::BufRef<'_>, i64, Standard>::from_data(BE::view_ref_mut(&region), n, 1);
+        f(&scalar_ref, &mut rest);
+    });
+}
 
+impl<D: Data> BootstrappingKeySet<D, i64> {
     /// Preprocesses every key into a [`BootstrappingKeysPrepared`] bundle: the conversion
-    /// keys at degree `2N` and the tensor key of the set's ring.
+    /// keys at degree `2N`, direct S2C stages, batched first-factor keys, fused CI weighted
+    /// conversion keys, and the tensor key of the set's ring.
     ///
     /// The keys are in the storage of `BE` and never leave it. [`Self::transfer_and_prepare`] takes the keys of
     /// another backend. A caller can instead prepare individual keys on the fly from the public fields.
@@ -343,23 +543,28 @@ impl<D: Data, W: ZnxWord> BootstrappingKeySet<D, W> {
     ///
     /// # Errors
     ///
-    /// None: it always returns `Ok`.
+    /// Returns an error if encoding deterministic fused CI diagonal plaintexts fails.
     pub fn prepare<BE>(
         &self,
         module: &Module<BE>,
         scratch: &mut ScratchArena<'_, BE>,
     ) -> Result<BootstrappingKeysPrepared<BE::OwnedBuf, BE>>
     where
-        BE: Backend<ZnxWord = W>,
-        GLWEAutomorphismKey<D, W>: GGLWEToBackendRef<BE> + GetGaloisElement + GGLWEInfos,
-        GLWETensorKey<D, W>: GGLWEToBackendRef<BE> + GGLWEInfos,
-        GLWETensorKey<D, W, ConjugateInvariant>: GGLWEToBackendRef<BE, ConjugateInvariant> + GGLWEInfos,
-        GLWESwitchingKey<D, W>: GGLWEToBackendRef<BE> + GLWESwitchingKeyDegrees + GGLWEInfos,
-        Module<BE>: ModuleCoreAlloc<OwnedBuf = BE::OwnedBuf, ZnxWord = BE::ZnxWord>
+        BE: Backend<ZnxWord = i64>,
+        GLWEAutomorphismKey<D, i64>: GGLWEToBackendRef<BE> + GetGaloisElement + GGLWEInfos,
+        GLWETensorKey<D, i64>: GGLWEToBackendRef<BE> + GGLWEInfos,
+        GLWETensorKey<D, i64, ConjugateInvariant>: GGLWEToBackendRef<BE, ConjugateInvariant> + GGLWEInfos,
+        GLWESwitchingKey<D, i64>: GGLWEToBackendRef<BE> + GLWESwitchingKeyDegrees + GGLWEInfos,
+        MatZnx<D, i64, Standard>: MatZnxToBackendRef<BE, Standard>,
+        Module<BE>: ModuleCoreAlloc<OwnedBuf = BE::OwnedBuf, ZnxWord = i64>
             + GLWEAutomorphismKeyPreparedFactory<BE>
             + GLWETensorKeyPreparedFactory<BE>
             + GLWESwitchingKeyPreparedFactory<BE>
-            + GLWECIKeyPreparedFactory<BE>,
+            + GLWECIKeyPreparedFactory<BE>
+            + GLWEDirectLinear<BE>
+            + GLWEKeyswitchBatch<BE>
+            + GLWECIWeightedConversion<BE>
+            + CKKSEncodingOps<BE, f64>,
         Module<BE>: GLWETensorKeyPreparedFactory<BE, ConjugateInvariant>,
     {
         let mut rotation_keys = HashMap::with_capacity(self.rotation_keys.len());
@@ -383,26 +588,107 @@ impl<D: Data, W: ZnxWord> BootstrappingKeySet<D, W> {
             prepared
         });
 
-        let mut switching = |key: &GLWESwitchingKey<D, W>| {
+        let mut switching = |key: &GLWESwitchingKey<D, i64>| {
             let mut prepared = module.glwe_switching_key_prepared_alloc_from_infos(key);
             module.glwe_switching_key_prepare(&mut prepared, key, scratch);
             prepared
         };
         let encapsulation_keys = self.encapsulation_keys.as_ref().map(|keys| keys.map(&mut switching));
 
-        let first_factor_keys = self
-            .first_factor_keys
-            .iter()
-            .map(|(&rotation, key)| (rotation, switching(key)))
-            .collect();
+        let (first_factor_keys, first_factor_batch) = if self.grouped_first_factor_batch && !self.first_factor_keys.is_empty() {
+            let mut ordered: Vec<(i64, &GLWESwitchingKey<D, i64>)> =
+                self.first_factor_keys.iter().map(|(&g, k)| (g, k)).collect();
+            let slots = ordered[0].1.n().as_usize() / 2;
+            ordered.sort_unstable_by_key(|&(g, _)| galois_rotation(g, slots));
+            let key_layout = GLWESwitchingKeyLayout::from(ordered[0].1.gglwe_layout());
+            let mut batch = module.glwe_keyswitch_batch_prepared_alloc(&key_layout, ordered.len());
+            for (row, (_, key)) in ordered.into_iter().enumerate() {
+                module.glwe_keyswitch_batch_prepare_row(&mut batch, row, &key.to_backend_ref(), scratch);
+            }
+            (HashMap::new(), Some(batch))
+        } else {
+            (
+                self.first_factor_keys
+                    .iter()
+                    .map(|(&rotation, key)| (rotation, switching(key)))
+                    .collect(),
+                None,
+            )
+        };
 
-        let conversion_keys = self.conversion_keys.as_ref().map(|(trace, embed)| {
-            let mut trace_key = module.glwe_ci_trace_key_prepared_alloc_from_infos(trace);
-            module.glwe_ci_key_prepare(&mut trace_key, trace, scratch);
-            let mut embed_key = module.glwe_ci_embed_key_prepared_alloc_from_infos(embed);
-            module.glwe_ci_key_prepare(&mut embed_key, embed, scratch);
-            (trace_key, embed_key)
-        });
+        let mut direct_s2c_stages = Vec::with_capacity(self.direct_s2c_stages.len());
+        for stage in &self.direct_s2c_stages {
+            let mut prep = module.glwe_direct_linear_stage_prepared_alloc(stage.layout());
+            module.glwe_direct_linear_stage_prepare(&mut prep, &stage.to_backend_ref::<BE>(), scratch);
+            direct_s2c_stages.push(prep);
+        }
+
+        let (conversion_keys, fused_ci_conversion, fused_ci_meta) = if let Some(fused) = &self.fused_ci_conversion {
+            let trace_key_layout = GLWESwitchingKeyLayout::from(fused.trace_keys[0].gglwe_layout());
+            let embed_key_layout = GLWESwitchingKeyLayout::from(fused.embed_key.gglwe_layout());
+            let n_boot = embed_key_layout.n().as_usize() / 2;
+            let base2k = embed_key_layout.base2k();
+            let order = 2 * n_boot as i64;
+            let trace_layout = GLWECIWeightedTraceLayout {
+                key_layout: trace_key_layout,
+                galois_elements: vec![
+                    1,
+                    galois_at(galois_of_rotation(1), order),
+                    galois_at(galois_of_rotation(-1), order),
+                ],
+            };
+            let embed_layout = GLWECIWeightedEmbedLayout {
+                key_layout: embed_key_layout,
+            };
+            let mut trace_prep = module.glwe_ci_weighted_trace_prepared_alloc(&trace_layout);
+            for (term, (key, shift)) in fused.trace_keys.iter().zip([0i64, 1, -1]).enumerate() {
+                let weight_pt = encode_ci_fused_trace_diagonal::<BE, f64>(module, base2k, fused.pre_log_delta, shift, scratch)?;
+                let key_ref = GGLWEToBackendRef::<BE, Standard>::to_backend_ref(key);
+                with_plaintext_int_poly(&weight_pt, scratch, |weight_int, rest| {
+                    module.glwe_ci_weighted_trace_prepare_term(
+                        &mut trace_prep,
+                        term,
+                        &key_ref,
+                        &weight_pt,
+                        weight_int,
+                        weight_pt.encoded_k().as_usize(),
+                        rest,
+                    );
+                });
+            }
+            let post_gain = ci_post_gain(fused.input_log_amplify, fused.log_msg_ratio);
+            let post_pt = encode_ci_post_plaintext::<BE, f64>(module, base2k, fused.post_log_delta, post_gain, scratch)?;
+            let mut embed_prep = module.glwe_ci_weighted_embed_prepared_alloc(&embed_layout);
+            let embed_ref = GGLWEToBackendRef::<BE, Standard>::to_backend_ref(&fused.embed_key);
+            with_plaintext_int_poly(&post_pt, scratch, |weight_int, rest| {
+                module.glwe_ci_weighted_embed_prepare(
+                    &mut embed_prep,
+                    &embed_ref,
+                    &post_pt,
+                    weight_int,
+                    post_pt.encoded_k().as_usize(),
+                    rest,
+                );
+            });
+            let meta = FusedCIConversionLayout {
+                trace_key: trace_key_layout,
+                embed_key: embed_key_layout,
+                pre_log_delta: fused.pre_log_delta,
+                post_log_delta: fused.post_log_delta,
+                input_log_amplify: fused.input_log_amplify,
+                log_msg_ratio: fused.log_msg_ratio,
+            };
+            (None, Some((trace_prep, embed_prep)), Some(meta))
+        } else {
+            let conv = self.conversion_keys.as_ref().map(|(trace, embed)| {
+                let mut trace_key = module.glwe_ci_trace_key_prepared_alloc_from_infos(trace);
+                module.glwe_ci_key_prepare(&mut trace_key, trace, scratch);
+                let mut embed_key = module.glwe_ci_embed_key_prepared_alloc_from_infos(embed);
+                module.glwe_ci_key_prepare(&mut embed_key, embed, scratch);
+                (trace_key, embed_key)
+            });
+            (conv, None, None)
+        };
 
         let mut keys = BootstrappingKeysPrepared {
             rotation_keys,
@@ -411,10 +697,21 @@ impl<D: Data, W: ZnxWord> BootstrappingKeySet<D, W> {
             encapsulation_keys,
             first_factor_keys,
             conversion_keys,
+            direct_s2c_stages,
+            first_factor_batch,
+            fused_ci_conversion,
+            fused_ci_meta,
             keys_layout: None,
         };
         keys.keys_layout = keys.read_keys_layout();
         Ok(keys)
+    }
+}
+
+impl<D: Data, W: ZnxWord> BootstrappingKeySet<D, W> {
+    /// The [secret gap](BootstrappingPlan::log_secret_gap) of the encapsulation keys, or zero without encapsulation.
+    pub fn log_secret_gap(&self) -> usize {
+        self.encapsulation_keys.as_ref().map_or(0, EncapsulationKeys::log_secret_gap)
     }
 }
 
@@ -494,6 +791,15 @@ impl<D: HostDataRef, W: ZnxWord> WriterTo for BootstrappingKeySet<D, W> {
             trace.write_to(writer)?;
             embed.write_to(writer)?;
         }
+        write_u64_le(writer, self.direct_s2c_stages.len() as u64)?;
+        for stage in &self.direct_s2c_stages {
+            stage.write_to(writer)?;
+        }
+        write_presence(self.grouped_first_factor_batch, writer)?;
+        write_presence(self.fused_ci_conversion.is_some(), writer)?;
+        if let Some(fused) = &self.fused_ci_conversion {
+            fused.write_to(writer)?;
+        }
         Ok(())
     }
 }
@@ -526,6 +832,21 @@ impl<D: HostDataMut, W: ZnxWord> ReaderFrom for BootstrappingKeySet<D, W> {
         if let Some((trace, embed)) = &mut self.conversion_keys {
             trace.read_from(reader)?;
             embed.read_from(reader)?;
+        }
+        let stage_count = read_u64_le(reader)? as usize;
+        if stage_count != self.direct_s2c_stages.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the serialized bootstrapping keys differ in direct S2C stage count",
+            ));
+        }
+        for stage in &mut self.direct_s2c_stages {
+            stage.read_from(reader)?;
+        }
+        read_presence(self.grouped_first_factor_batch, reader)?;
+        read_presence(self.fused_ci_conversion.is_some(), reader)?;
+        if let Some(fused) = &mut self.fused_ci_conversion {
+            fused.read_from(reader)?;
         }
         Ok(())
     }
@@ -564,6 +885,13 @@ impl ValidateSecurity for BootstrappingKeysLayout {
         if let Some((trace, embed)) = &self.conversion_keys {
             moduli.push(Modulus::of("trace key", dense, trace));
             moduli.push(Modulus::of("embed key", dense, embed));
+        }
+        if let Some(fused) = &self.fused_ci_conversion {
+            moduli.push(Modulus::of("fused trace key", dense, &fused.trace_key));
+            moduli.push(Modulus::of("fused embed key", dense, &fused.embed_key));
+        }
+        for stage in &self.direct_s2c_stages {
+            moduli.extend(stage.moduli(&dense));
         }
         if let Some(encapsulation) = &self.encapsulation {
             moduli.push(Modulus::of(
@@ -608,6 +936,15 @@ pub struct BootstrappingKeysLayout {
     /// Layouts of the trace and embedding keys of degree `2N`, with EvalMod on
     /// the conjugate-invariant ring: they cover what CoeffsToSlots and EvalMod leave.
     pub conversion_keys: Option<(GLWESwitchingKeyLayout, GLWESwitchingKeyLayout)>,
+    /// Direct weighted-key stages replacing `SlotsToCoeffs` rotation keys when
+    /// [`BootstrappingPlan::s2c_direct`] is enabled (empty otherwise).
+    pub direct_s2c_stages: Vec<GLWEDirectLinearStageLayout>,
+    /// Whether `first_factor_key` keys are prepared into a single-digit batched table
+    /// ([`GLWEKeyswitchBatchPrepared`]) for grouped public-FFT raise.
+    pub grouped_first_factor_batch: bool,
+    /// Layout and diagonal parameters for fused conjugate-invariant conversions
+    /// ([`CIConversion::FusedButterfly`]), mutually exclusive with `conversion_keys`.
+    pub fused_ci_conversion: Option<FusedCIConversionLayout>,
 }
 
 impl BootstrappingKeysLayout {
@@ -669,10 +1006,24 @@ impl BootstrappingKeysLayout {
         Module<BE>: GLWEAutomorphismKeyEncryptSk<BE>
             + GLWETensorKeyEncryptSk<BE>
             + GLWESwitchingKeyEncryptSk<BE>
-            + GLWECIKeyEncryptSk<BE>,
+            + GLWECIKeyEncryptSk<BE>
+            + GLWEDirectLinear<BE>,
         Module<BE>: GLWETensorKeyEncryptSk<BE, ConjugateInvariant>,
     {
-        let linear = self.linear_keys_tmp_bytes(module);
+        let mut linear = self.linear_keys_tmp_bytes(module);
+        for stage in &self.direct_s2c_stages {
+            let diag_upload = BE::scratch_aligned(BE::mat_znx_bytes_of(stage.n.as_usize(), stage.num_rows(), 1, 1, 1));
+            linear = linear.max(diag_upload + module.glwe_direct_linear_stage_encrypt_sk_tmp_bytes(stage));
+        }
+        if let Some(fused) = &self.fused_ci_conversion {
+            let ci_keys = <Module<BE> as GLWETensorKeyEncryptSk<BE, ConjugateInvariant>>::glwe_tensor_key_encrypt_sk_tmp_bytes(
+                module,
+                &self.tensor_key,
+            )
+            .max(self.secret_bytes::<BE>() + module.glwe_ci_key_encrypt_sk_tmp_bytes(&fused.trace_key))
+            .max(module.glwe_ci_key_encrypt_sk_tmp_bytes(&fused.embed_key));
+            return linear.max(self.secret_bytes::<BE>() + ci_keys);
+        }
         match &self.conversion_keys {
             Some((trace, embed)) => {
                 let ci_keys =
@@ -699,6 +1050,10 @@ impl BootstrappingKeysLayout {
             + GLWESwitchingKeyPreparedFactory<BE>
             + GLWETensorKeyPreparedFactory<BE>
             + GLWECIKeyPreparedFactory<BE>
+            + GLWEDirectLinear<BE>
+            + GLWEKeyswitchBatch<BE>
+            + GLWECIWeightedConversion<BE>
+            + CKKSEncodingHostOps<BE, f64>
             + GLWEBytesOf<BE>
             + GGLWEBytesOf<BE>,
         Module<BE>: GLWETensorKeyPreparedFactory<BE, ConjugateInvariant>,
@@ -712,6 +1067,37 @@ impl BootstrappingKeysLayout {
         }
         for layout in self.raise_key_layouts() {
             bytes = bytes.max(moved(&layout) + module.glwe_switching_key_prepare_tmp_bytes(&layout));
+        }
+        if self.grouped_first_factor_batch
+            && let Some(ff) = &self.first_factor_key
+        {
+            bytes = bytes.max(moved(ff) + module.glwe_keyswitch_batch_prepare_row_tmp_bytes(ff));
+        }
+        for stage in &self.direct_s2c_stages {
+            let moved_stage = BE::scratch_aligned(BE::mat_znx_bytes_of(
+                stage.n.as_usize(),
+                stage.num_rows(),
+                1,
+                stage.rank.as_usize() + 1,
+                stage.key_limbs,
+            ));
+            bytes = bytes.max(moved_stage + module.glwe_direct_linear_stage_prepare_tmp_bytes(stage));
+        }
+        if let Some(fused) = &self.fused_ci_conversion {
+            let n_wide = fused.embed_key.n().as_usize();
+            let int_poly = BE::scratch_aligned(BE::scalar_znx_bytes_of(n_wide, 1));
+            let encode_pt = <Module<BE> as CKKSEncodingHostOps<BE, f64>>::ckks_encoding_host_tmp_bytes(module, n_wide / 2);
+            return bytes
+                .max(encode_pt)
+                .max(int_poly + moved(&fused.trace_key) + module.glwe_ci_weighted_trace_prepare_term_tmp_bytes(&fused.trace_key))
+                .max(int_poly + moved(&fused.embed_key) + module.glwe_ci_weighted_embed_prepare_tmp_bytes(&fused.embed_key))
+                .max(
+                    moved(&self.tensor_key)
+                        + <Module<BE> as GLWETensorKeyPreparedFactory<BE, ConjugateInvariant>>::glwe_tensor_key_prepare_tmp_bytes(
+                            module,
+                            &self.tensor_key,
+                        ),
+                );
         }
         match &self.conversion_keys {
             Some((trace, embed)) => bytes
@@ -813,7 +1199,8 @@ impl<BE: Backend, F> BootstrappingContextPrepared<BE, F> {
         scratch: &mut ScratchArena<'_, BE>,
     ) -> Result<BootstrappingKeySet<BE::OwnedBuf, BE::ZnxWord>>
     where
-        Module<BE>: ModuleCoreAlloc<OwnedBuf = BE::OwnedBuf, ZnxWord = BE::ZnxWord>
+        BE: Backend<ZnxWord = i64> + CKKSEncodingImpl<f64, Standard>,
+        Module<BE>: ModuleCoreAlloc<OwnedBuf = BE::OwnedBuf, ZnxWord = i64>
             + CyclotomicOrder
             + GLWEAutomorphismKeyEncryptSk<BE>
             + GLWETensorKeyEncryptSk<BE>
@@ -821,7 +1208,8 @@ impl<BE: Backend, F> BootstrappingContextPrepared<BE, F> {
             + GLWESecretSampling<BE>
             + VecZnxAutomorphism<BE>
             + VecZnxSwitchRing<BE>
-            + GLWECIKeyEncryptSk<BE>,
+            + GLWECIKeyEncryptSk<BE>
+            + GLWEDirectLinear<BE>,
         Module<BE>: GLWETensorKeyEncryptSk<BE, ConjugateInvariant> + GLWESecretSampling<BE, ConjugateInvariant>,
     {
         self.plan
@@ -850,8 +1238,8 @@ impl BootstrappingPlan {
         scratch: &mut ScratchArena<'_, BE>,
     ) -> Result<BootstrappingKeySet<BE::OwnedBuf, BE::ZnxWord>>
     where
-        BE: Backend,
-        Module<BE>: ModuleCoreAlloc<OwnedBuf = BE::OwnedBuf, ZnxWord = BE::ZnxWord>
+        BE: Backend<ZnxWord = i64> + CKKSEncodingImpl<f64, Standard>,
+        Module<BE>: ModuleCoreAlloc<OwnedBuf = BE::OwnedBuf, ZnxWord = i64>
             + CyclotomicOrder
             + GLWEAutomorphismKeyEncryptSk<BE>
             + GLWETensorKeyEncryptSk<BE>
@@ -859,7 +1247,8 @@ impl BootstrappingPlan {
             + GLWESecretSampling<BE>
             + VecZnxAutomorphism<BE>
             + VecZnxSwitchRing<BE>
-            + GLWECIKeyEncryptSk<BE>,
+            + GLWECIKeyEncryptSk<BE>
+            + GLWEDirectLinear<BE>,
         Module<BE>: GLWETensorKeyEncryptSk<BE, ConjugateInvariant> + GLWESecretSampling<BE, ConjugateInvariant>,
     {
         // The cyclotomic order of the secret's degree, which the module may exceed.
@@ -911,6 +1300,12 @@ impl BootstrappingPlan {
             self.eval_mod_ring(),
             cyclotomic_order,
             self.log_secret_gap(),
+            self.s2c_direct(),
+            self.slots_to_coeffs().clone(),
+            self.grouped_public_fft_raise(),
+            self.input_log_amplify(),
+            self.eval_mod().log_msg_ratio,
+            log_n,
         ))
     }
 }
@@ -927,9 +1322,16 @@ pub(crate) struct KeyRecipe {
     eval_mod_ring: EvalModRing,
     cyclotomic_order: i64,
     log_secret_gap: usize,
+    s2c_direct: bool,
+    slots_to_coeffs: DFTPlan,
+    grouped_public_fft_raise: bool,
+    input_log_amplify: usize,
+    log_msg_ratio: usize,
+    log_n: usize,
 }
 
 impl KeyRecipe {
+    #[expect(clippy::too_many_arguments, reason = "internal key recipe constructor")]
     fn new(
         mut galois_elements: BTreeSet<i64>,
         first_factor_galois: Vec<i64>,
@@ -937,6 +1339,12 @@ impl KeyRecipe {
         eval_mod_ring: EvalModRing,
         cyclotomic_order: i64,
         log_secret_gap: usize,
+        s2c_direct: bool,
+        slots_to_coeffs: DFTPlan,
+        grouped_public_fft_raise: bool,
+        input_log_amplify: usize,
+        log_msg_ratio: usize,
+        log_n: usize,
     ) -> Self {
         // Conjugation, for the split forward transform.
         if eval_mod_ring == EvalModRing::Standard {
@@ -949,7 +1357,23 @@ impl KeyRecipe {
             eval_mod_ring,
             cyclotomic_order,
             log_secret_gap,
+            s2c_direct,
+            slots_to_coeffs,
+            grouped_public_fft_raise,
+            input_log_amplify,
+            log_msg_ratio,
+            log_n,
         }
+    }
+
+    fn is_fused_ci(&self) -> bool {
+        matches!(
+            self.eval_mod_ring,
+            EvalModRing::ConjugateInvariant {
+                pre: CIConversion::FusedButterfly { .. },
+                ..
+            }
+        )
     }
 
     #[expect(
@@ -967,15 +1391,16 @@ impl KeyRecipe {
         scratch: &mut ScratchArena<'_, BE>,
     ) -> Result<BootstrappingKeySet<BE::OwnedBuf, BE::ZnxWord>>
     where
-        BE: Backend,
-        Module<BE>: ModuleCoreAlloc<OwnedBuf = BE::OwnedBuf, ZnxWord = BE::ZnxWord>
+        BE: Backend<ZnxWord = i64> + CKKSEncodingImpl<f64, Standard>,
+        Module<BE>: ModuleCoreAlloc<OwnedBuf = BE::OwnedBuf, ZnxWord = i64>
             + GLWEAutomorphismKeyEncryptSk<BE>
             + GLWETensorKeyEncryptSk<BE>
             + GLWESwitchingKeyEncryptSk<BE>
             + GLWESecretSampling<BE>
             + VecZnxAutomorphism<BE>
             + VecZnxSwitchRing<BE>
-            + GLWECIKeyEncryptSk<BE>,
+            + GLWECIKeyEncryptSk<BE>
+            + GLWEDirectLinear<BE>,
         Module<BE>: GLWETensorKeyEncryptSk<BE, ConjugateInvariant> + GLWESecretSampling<BE, ConjugateInvariant>,
     {
         let refuse = |reason: &str| -> anyhow::Error {
@@ -993,7 +1418,12 @@ impl KeyRecipe {
         let ci_hamming_weight = if self.eval_mod_ring == EvalModRing::Standard {
             None
         } else {
-            let (true, Distribution::TernaryFixed(hamming_weight)) = (layout.conversion_keys.is_some(), *sk_dense.dist()) else {
+            let has_ci_layout = if self.is_fused_ci() {
+                layout.fused_ci_conversion.is_some()
+            } else {
+                layout.conversion_keys.is_some()
+            };
+            let (true, Distribution::TernaryFixed(hamming_weight)) = (has_ci_layout, *sk_dense.dist()) else {
                 return Err(refuse(
                     "EvalMod on the CI ring takes conversion key layouts and a fixed-weight ternary dense secret",
                 ));
@@ -1013,9 +1443,22 @@ impl KeyRecipe {
 
         let mut keys = self.alloc_keys(module, layout);
         self.encrypt_linear_keys(&mut keys, module, sk_dense, source_xs, source_xe, source_xa, scratch);
-        if let (Some(hamming_weight), Some(ci_tensor_key), Some((trace_key, embed_key))) =
-            (ci_hamming_weight, &mut keys.ci_tensor_key, &mut keys.conversion_keys)
-        {
+        if self.s2c_direct {
+            let diags = build_direct_s2c_diagonals(module, self.log_n, &self.slots_to_coeffs)?;
+            let n = 1usize << self.log_n;
+            for (stage, (_, host_mat)) in keys.direct_s2c_stages.iter_mut().zip(diags) {
+                let num_rows = stage.layout().num_rows();
+                scratch.scope(|scratch| {
+                    let mat_bytes = BE::mat_znx_bytes_of(n, num_rows, 1, 1, 1);
+                    let (mut region, mut rest) = scratch.take_region(mat_bytes);
+                    BE::copy_host_to_view(&mut region, host_mat.data().as_ref());
+                    let mat_ref =
+                        MatZnx::<BE::BufRef<'_>, i64, Standard>::from_data(BE::view_ref_mut(&region), n, num_rows, 1, 1, 1);
+                    module.glwe_direct_linear_stage_encrypt_sk(stage, &mat_ref, sk_dense, source_xe, source_xa, &mut rest);
+                });
+            }
+        }
+        if let (Some(hamming_weight), Some(ci_tensor_key)) = (ci_hamming_weight, &mut keys.ci_tensor_key) {
             let (mut sk_ci, mut scratch) = scratch
                 .borrow()
                 .take_glwe_secret_scratch::<ConjugateInvariant>(sk_dense.n(), sk_dense.rank());
@@ -1023,8 +1466,43 @@ impl KeyRecipe {
             // Created here and wiped before returning: it backs no public key and is not serialized.
             *sk_ci.dist_mut() = Distribution::ENCAPSULATED("ci-eval-mod");
             module.glwe_tensor_key_encrypt_sk(ci_tensor_key, &sk_ci, source_xe, source_xa, &mut scratch);
-            module.glwe_ci_trace_key_encrypt_sk(trace_key, &sk_ci, sk_dense, source_xe, source_xa, &mut scratch);
-            module.glwe_ci_embed_key_encrypt_sk(embed_key, &sk_ci, sk_dense, source_xe, source_xa, &mut scratch);
+            if let Some(fused) = &mut keys.fused_ci_conversion {
+                module.glwe_ci_trace_key_encrypt_sk(
+                    &mut fused.trace_keys[0],
+                    &sk_ci,
+                    sk_dense,
+                    source_xe,
+                    source_xa,
+                    &mut scratch,
+                );
+                {
+                    let (mut rotated, mut work) = scratch.borrow().take_glwe_secret_scratch(sk_dense.n(), sk_dense.rank());
+                    *rotated.dist_mut() = *sk_dense.dist();
+                    let sk_ref = GLWESecretToBackendRef::<BE>::to_backend_ref(sk_dense);
+                    for (slot, shift) in [(1usize, 1i64), (2, -1)] {
+                        {
+                            let src = scalar_znx_as_vec_znx_backend_ref_from_ref::<BE, Standard>(sk_ref.data());
+                            let mut dst = scalar_znx_as_vec_znx_backend_mut_from_mut::<BE, Standard>(rotated.data_mut());
+                            let p = galois_at(galois_of_rotation(shift), self.cyclotomic_order);
+                            for col in 0..sk_dense.rank().as_usize() {
+                                module.vec_znx_automorphism(p, &mut dst, col, &src, col);
+                            }
+                        }
+                        module.glwe_ci_trace_key_encrypt_sk(
+                            &mut fused.trace_keys[slot],
+                            &sk_ci,
+                            &rotated,
+                            source_xe,
+                            source_xa,
+                            &mut work,
+                        );
+                    }
+                }
+                module.glwe_ci_embed_key_encrypt_sk(&mut fused.embed_key, &sk_ci, sk_dense, source_xe, source_xa, &mut scratch);
+            } else if let Some((trace_key, embed_key)) = &mut keys.conversion_keys {
+                module.glwe_ci_trace_key_encrypt_sk(trace_key, &sk_ci, sk_dense, source_xe, source_xa, &mut scratch);
+                module.glwe_ci_embed_key_encrypt_sk(embed_key, &sk_ci, sk_dense, source_xe, source_xa, &mut scratch);
+            }
         }
         scratch.wipe(layout.generate_tmp_bytes(module));
         Ok(keys)
@@ -1034,20 +1512,36 @@ impl KeyRecipe {
     /// as `op`.
     fn check_layout<BE: Backend>(&self, op: &'static str, module: &Module<BE>, layout: &BootstrappingKeysLayout) -> Result<()> {
         let standard = self.eval_mod_ring == EvalModRing::Standard;
-        if standard == layout.conversion_keys.is_some() {
-            let reason = if standard {
-                "conversion key layouts serve EvalMod on the conjugate-invariant ring only"
-            } else {
-                "EvalMod on the conjugate-invariant ring takes conversion key layouts"
-            };
-            return Err(CKKSCompositionError::InvalidOperand {
-                op,
-                reason: reason.into(),
+        let fused = self.is_fused_ci();
+        if standard {
+            if layout.conversion_keys.is_some() || layout.fused_ci_conversion.is_some() {
+                return Err(CKKSCompositionError::InvalidOperand {
+                    op,
+                    reason: "conversion key layouts serve EvalMod on the conjugate-invariant ring only".into(),
+                }
+                .into());
             }
-            .into());
-        }
-        if let Some((trace, _)) = &layout.conversion_keys {
-            crate::ensure_operand_degrees(op, module, [trace.n()])?;
+        } else if fused {
+            if layout.fused_ci_conversion.is_none() || layout.conversion_keys.is_some() {
+                return Err(CKKSCompositionError::InvalidOperand {
+                    op,
+                    reason: "FusedButterfly EvalMod on the CI ring takes fused_ci_conversion and no plain conversion_keys".into(),
+                }
+                .into());
+            }
+            let fc = layout.fused_ci_conversion.as_ref().unwrap();
+            crate::ensure_operand_degrees(op, module, [fc.trace_key.n(), fc.embed_key.n()])?;
+        } else {
+            if layout.conversion_keys.is_none() || layout.fused_ci_conversion.is_some() {
+                return Err(CKKSCompositionError::InvalidOperand {
+                    op,
+                    reason: "EvalMod on the conjugate-invariant ring takes conversion key layouts".into(),
+                }
+                .into());
+            }
+            if let Some((trace, _)) = &layout.conversion_keys {
+                crate::ensure_operand_degrees(op, module, [trace.n()])?;
+            }
         }
 
         let encapsulated = self.sparse_secret_hamming_weight.is_some();
@@ -1065,12 +1559,40 @@ impl KeyRecipe {
             if layout.first_factor_key.is_some() { "a" } else { "no" },
             first_factor_galois.len()
         );
+        anyhow::ensure!(
+            layout.grouped_first_factor_batch == self.grouped_public_fft_raise,
+            "bootstrapping key layout grouped_first_factor_batch ({}) disagrees with recipe ({})",
+            layout.grouped_first_factor_batch,
+            self.grouped_public_fft_raise
+        );
         if let Some(encaps) = &layout.encapsulation {
             anyhow::ensure!(
                 encaps.sparse_to_dense.is_some() == first_factor_galois.is_empty(),
                 "bootstrapping key layout {} a sparse-to-dense key, which the recipe uses only without the first factor on the raise",
                 if encaps.sparse_to_dense.is_some() { "has" } else { "lacks" }
             );
+        }
+
+        anyhow::ensure!(
+            layout.direct_s2c_stages.is_empty() == !self.s2c_direct,
+            "bootstrapping key layout direct_s2c_stages presence disagrees with recipe s2c_direct={}",
+            self.s2c_direct
+        );
+        if self.s2c_direct {
+            let expected_galois = self.slots_to_coeffs.diagonal_galois(self.log_n);
+            anyhow::ensure!(
+                layout.direct_s2c_stages.len() == expected_galois.len(),
+                "direct S2C stage count ({}) does not match plan ({})",
+                layout.direct_s2c_stages.len(),
+                expected_galois.len()
+            );
+            for (stage, expected) in layout.direct_s2c_stages.iter().zip(&expected_galois) {
+                let want: Vec<i64> = expected.iter().map(|&g| galois_at(g, self.cyclotomic_order)).collect();
+                anyhow::ensure!(
+                    stage.galois_elements == want,
+                    "direct S2C stage Galois elements do not match plan"
+                );
+            }
         }
 
         anyhow::ensure!(
@@ -1118,6 +1640,24 @@ impl KeyRecipe {
                     module.glwe_ci_trace_key_alloc_from_infos(trace),
                     module.glwe_ci_embed_key_alloc_from_infos(embed),
                 )
+            }),
+            direct_s2c_stages: layout
+                .direct_s2c_stages
+                .iter()
+                .map(|stage| GLWEDirectLinearStage::alloc_backend::<BE>(stage))
+                .collect(),
+            grouped_first_factor_batch: layout.grouped_first_factor_batch,
+            fused_ci_conversion: layout.fused_ci_conversion.as_ref().map(|fc| FusedCIConversionKeys {
+                trace_keys: [
+                    module.glwe_ci_trace_key_alloc_from_infos(&fc.trace_key),
+                    module.glwe_ci_trace_key_alloc_from_infos(&fc.trace_key),
+                    module.glwe_ci_trace_key_alloc_from_infos(&fc.trace_key),
+                ],
+                embed_key: module.glwe_ci_embed_key_alloc_from_infos(&fc.embed_key),
+                pre_log_delta: fc.pre_log_delta,
+                post_log_delta: fc.post_log_delta,
+                input_log_amplify: self.input_log_amplify,
+                log_msg_ratio: self.log_msg_ratio,
             }),
         }
     }
@@ -1248,7 +1788,7 @@ impl KeyRecipe {
     }
 }
 
-impl<D: Data, W: ZnxWord> BootstrappingKeySet<D, W> {
+impl<D: Data> BootstrappingKeySet<D, i64> {
     /// [`Self::prepare`] for keys held by another backend: each key is moved
     /// into `module`'s storage, prepared there, and its moved copy dropped
     /// before the next one, so that one unprepared key at most is resident.
@@ -1256,7 +1796,7 @@ impl<D: Data, W: ZnxWord> BootstrappingKeySet<D, W> {
     ///
     /// # Errors
     ///
-    /// None: it always returns `Ok`.
+    /// Returns an error if encoding deterministic fused CI diagonal plaintexts fails.
     pub fn transfer_and_prepare<BE>(
         &self,
         module: &Module<BE>,
@@ -1264,11 +1804,15 @@ impl<D: Data, W: ZnxWord> BootstrappingKeySet<D, W> {
     ) -> Result<BootstrappingKeysPrepared<BE::OwnedBuf, BE>>
     where
         D: CopyToHost,
-        BE: Backend<ZnxWord = W>,
+        BE: Backend<ZnxWord = i64>,
         Module<BE>: GLWEAutomorphismKeyPreparedFactory<BE>
             + GLWETensorKeyPreparedFactory<BE>
             + GLWESwitchingKeyPreparedFactory<BE>
-            + GLWECIKeyPreparedFactory<BE>,
+            + GLWECIKeyPreparedFactory<BE>
+            + GLWEDirectLinear<BE>
+            + GLWEKeyswitchBatch<BE>
+            + GLWECIWeightedConversion<BE>
+            + CKKSEncodingOps<BE, f64>,
         Module<BE>: GLWETensorKeyPreparedFactory<BE, ConjugateInvariant>,
     {
         let mut rotation_keys = HashMap::with_capacity(self.rotation_keys.len());
@@ -1298,25 +1842,129 @@ impl<D: Data, W: ZnxWord> BootstrappingKeySet<D, W> {
             prepared
         });
 
-        let mut switching = |key: &GLWESwitchingKey<D, W>| {
+        let mut switching = |key: &GLWESwitchingKey<D, i64>| {
             let mut prepared = module.glwe_switching_key_prepared_alloc_from_infos(key);
             prepare_moved_switching_key(module, &mut prepared, key, scratch);
             prepared
         };
         let encapsulation_keys = self.encapsulation_keys.as_ref().map(|keys| keys.map(&mut switching));
-        let first_factor_keys = self
-            .first_factor_keys
-            .iter()
-            .map(|(&rotation, key)| (rotation, switching(key)))
-            .collect();
+        let (first_factor_keys, first_factor_batch) = if self.grouped_first_factor_batch && !self.first_factor_keys.is_empty() {
+            let mut ordered: Vec<(i64, &GLWESwitchingKey<D, i64>)> =
+                self.first_factor_keys.iter().map(|(&g, k)| (g, k)).collect();
+            let slots = ordered[0].1.n().as_usize() / 2;
+            ordered.sort_unstable_by_key(|&(g, _)| galois_rotation(g, slots));
+            let key_layout = GLWESwitchingKeyLayout::from(ordered[0].1.gglwe_layout());
+            let mut batch = module.glwe_keyswitch_batch_prepared_alloc(&key_layout, ordered.len());
+            for (row, (_, key)) in ordered.into_iter().enumerate() {
+                scratch.scope(|scratch| {
+                    let (mut moved, mut rest) = scratch.take_gglwe_scratch(key);
+                    key.transfer_into(&mut moved);
+                    module.glwe_keyswitch_batch_prepare_row(&mut batch, row, &moved.to_backend_ref(), &mut rest);
+                });
+            }
+            (HashMap::new(), Some(batch))
+        } else {
+            (
+                self.first_factor_keys
+                    .iter()
+                    .map(|(&rotation, key)| (rotation, switching(key)))
+                    .collect(),
+                None,
+            )
+        };
 
-        let conversion_keys = self.conversion_keys.as_ref().map(|(trace, embed)| {
-            let mut trace_key = module.glwe_ci_trace_key_prepared_alloc_from_infos(trace);
-            prepare_moved_ci_key(module, &mut trace_key, trace, scratch);
-            let mut embed_key = module.glwe_ci_embed_key_prepared_alloc_from_infos(embed);
-            prepare_moved_ci_key(module, &mut embed_key, embed, scratch);
-            (trace_key, embed_key)
-        });
+        let mut direct_s2c_stages = Vec::with_capacity(self.direct_s2c_stages.len());
+        for stage in &self.direct_s2c_stages {
+            let sl = stage.layout();
+            let mut prep = module.glwe_direct_linear_stage_prepared_alloc(sl);
+            let mat_bytes = BE::mat_znx_bytes_of(sl.n.as_usize(), sl.num_rows(), 1, sl.rank.as_usize() + 1, sl.key_limbs);
+            let mut host_bytes = vec![0u8; mat_bytes];
+            stage.data().data().copy_to_host(&mut host_bytes);
+            scratch.scope(|scratch| {
+                let (mut region, mut rest) = scratch.take_region(mat_bytes);
+                BE::copy_host_to_view(&mut region, &host_bytes);
+                let mat_ref = MatZnx::<BE::BufRef<'_>, i64, Standard>::from_data(
+                    BE::view_ref_mut(&region),
+                    sl.n.as_usize(),
+                    sl.num_rows(),
+                    1,
+                    sl.rank.as_usize() + 1,
+                    sl.key_limbs,
+                );
+                let stage_ref = GLWEDirectLinearStageBackendRef::from_parts(sl, mat_ref);
+                module.glwe_direct_linear_stage_prepare(&mut prep, &stage_ref, &mut rest);
+            });
+            direct_s2c_stages.push(prep);
+        }
+
+        let (conversion_keys, fused_ci_conversion, fused_ci_meta) = if let Some(fused) = &self.fused_ci_conversion {
+            let trace_key_layout = GLWESwitchingKeyLayout::from(fused.trace_keys[0].gglwe_layout());
+            let embed_key_layout = GLWESwitchingKeyLayout::from(fused.embed_key.gglwe_layout());
+            let n_boot = embed_key_layout.n().as_usize() / 2;
+            let base2k = embed_key_layout.base2k();
+            let order = 2 * n_boot as i64;
+            let trace_layout = GLWECIWeightedTraceLayout {
+                key_layout: trace_key_layout,
+                galois_elements: vec![
+                    1,
+                    galois_at(galois_of_rotation(1), order),
+                    galois_at(galois_of_rotation(-1), order),
+                ],
+            };
+            let embed_layout = GLWECIWeightedEmbedLayout {
+                key_layout: embed_key_layout,
+            };
+            let mut trace_prep = module.glwe_ci_weighted_trace_prepared_alloc(&trace_layout);
+            for (term, (key, shift)) in fused.trace_keys.iter().zip([0i64, 1, -1]).enumerate() {
+                let weight_pt = encode_ci_fused_trace_diagonal::<BE, f64>(module, base2k, fused.pre_log_delta, shift, scratch)?;
+                with_plaintext_int_poly(&weight_pt, scratch, |weight_int, rest| {
+                    let (mut moved, mut rest2) = rest.borrow().take_gglwe_scratch(key);
+                    key.transfer_into(&mut moved);
+                    module.glwe_ci_weighted_trace_prepare_term(
+                        &mut trace_prep,
+                        term,
+                        &moved.to_backend_ref(),
+                        &weight_pt,
+                        weight_int,
+                        weight_pt.encoded_k().as_usize(),
+                        &mut rest2,
+                    );
+                });
+            }
+            let post_gain = ci_post_gain(fused.input_log_amplify, fused.log_msg_ratio);
+            let post_pt = encode_ci_post_plaintext::<BE, f64>(module, base2k, fused.post_log_delta, post_gain, scratch)?;
+            let mut embed_prep = module.glwe_ci_weighted_embed_prepared_alloc(&embed_layout);
+            with_plaintext_int_poly(&post_pt, scratch, |weight_int, rest| {
+                let (mut moved, mut rest2) = rest.borrow().take_gglwe_scratch(&fused.embed_key);
+                fused.embed_key.transfer_into(&mut moved);
+                module.glwe_ci_weighted_embed_prepare(
+                    &mut embed_prep,
+                    &moved.to_backend_ref(),
+                    &post_pt,
+                    weight_int,
+                    post_pt.encoded_k().as_usize(),
+                    &mut rest2,
+                );
+            });
+            let meta = FusedCIConversionLayout {
+                trace_key: trace_key_layout,
+                embed_key: embed_key_layout,
+                pre_log_delta: fused.pre_log_delta,
+                post_log_delta: fused.post_log_delta,
+                input_log_amplify: fused.input_log_amplify,
+                log_msg_ratio: fused.log_msg_ratio,
+            };
+            (None, Some((trace_prep, embed_prep)), Some(meta))
+        } else {
+            let conv = self.conversion_keys.as_ref().map(|(trace, embed)| {
+                let mut trace_key = module.glwe_ci_trace_key_prepared_alloc_from_infos(trace);
+                prepare_moved_ci_key(module, &mut trace_key, trace, scratch);
+                let mut embed_key = module.glwe_ci_embed_key_prepared_alloc_from_infos(embed);
+                prepare_moved_ci_key(module, &mut embed_key, embed, scratch);
+                (trace_key, embed_key)
+            });
+            (conv, None, None)
+        };
 
         let mut keys = BootstrappingKeysPrepared {
             rotation_keys,
@@ -1325,6 +1973,10 @@ impl<D: Data, W: ZnxWord> BootstrappingKeySet<D, W> {
             encapsulation_keys,
             first_factor_keys,
             conversion_keys,
+            direct_s2c_stages,
+            first_factor_batch,
+            fused_ci_conversion,
+            fused_ci_meta,
             keys_layout: None,
         };
         keys.keys_layout = keys.read_keys_layout();

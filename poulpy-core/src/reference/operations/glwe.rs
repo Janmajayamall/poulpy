@@ -1889,13 +1889,13 @@ fn one_pass_keeps_two_step_noise<Rg: Ring>(
 
 /// Width a product of operands up to `operands_k` is resolved at into a result of `res_k` bits: the result's where it
 /// is wider, as far as `tsk` decomposes exactly.
-pub(crate) fn product_tensor_k(operands_k: TorusPrecision, res_k: TorusPrecision, tsk: &impl GGLWEInfos) -> TorusPrecision {
+pub fn product_tensor_k(operands_k: TorusPrecision, res_k: TorusPrecision, tsk: &impl GGLWEInfos) -> TorusPrecision {
     operands_k.max(res_k.min(tsk.gglwe_layout().max_input_k()))
 }
 
 /// The limbs and route of a one-pass product, from [`one_pass_shape`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct OnePassShape {
+pub struct OnePassShape {
     /// Limbs of the product columns: those the tensor covers and their guard limbs.
     pub dft_size: usize,
     /// Limbs of the digits of `d2`, those of the product columns the tensor covers, without the guard limbs, which
@@ -1919,7 +1919,7 @@ impl OnePassShape {
 /// a result of the layout `res_infos`, through a tensor of the layout `tensor_infos` and the key `tsk`: relinearized as
 /// a tensor unless of rank 1, at `cnv_offset >= base2k` and with `tsk` at the `base2k` of `res_infos`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn one_pass_shape<BE: Backend, Rg: Ring>(
+pub fn one_pass_shape<BE: Backend, Rg: Ring>(
     res_infos: &GLWELayout,
     tensor_infos: &GLWELayout,
     tsk: &crate::layouts::GLWETensorKeyPreparedBackendRef<'_, BE, Rg>,

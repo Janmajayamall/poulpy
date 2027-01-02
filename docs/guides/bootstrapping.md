@@ -89,8 +89,8 @@ EvalMod is the homomorphic `x mod 1`, the pipeline's only non-linear stage.
 No low-degree polynomial computes `mod`, so EvalMod approximates it with a **periodic** function `f` whose period matches `q`: periodicity collapses every `I·q`, so `f(I·q + Δ·m)` depends on `m` alone.
 Because `f` is only locally linear in `m`, it can be post-composed with its inverse `f⁻¹` (the arcsine for the trigonometric families) to recover a value linear in `m` across the whole interval.
 
-Six approximations are available, selected by `EvalModType`.
-`CosHK` is a discrete cosine fit (the Han & Ki method) that is best for a small interval `K`; `CosHKEven` fits it in a centred variable so the base polynomial is even, and is the variant most presets use; `CompactCos` is a fixed even fit of degree 32, for `K = 16` and a message ratio of 13 bits only, whose base takes six ciphertext products where that of the presets' `CosHKEven` takes nine; `SinCheby` and `CosCheby` are continuous Chebyshev fits, with `CosCheby` overtaking `CosHK` as `K` grows; `ExpCmplx` is the complex exponential.
+Seven approximations are available, selected by `EvalModType`.
+`CosHK` is a discrete cosine fit (the Han & Ki method) that is best for a small interval `K`; `CosHKEven` fits it in a centred variable so the base polynomial is even, and is the variant most presets use; `CompactCos` is a fixed even fit of degree 32, for `K = 16` and a message ratio of 13 bits only, whose base takes six ciphertext products where that of the presets' `CosHKEven` takes nine; `CompactCosScaled([usize; 8])` evaluates the same degree-32 polynomial with an explicit per-level scale schedule, exact `i128` ties-to-even affine quartics, and fused `2·y² − c` angle doublings dispatched directly through `GLWETensoring`; `SinCheby` and `CosCheby` are continuous Chebyshev fits, with `CosCheby` overtaking `CosHK` as `K` grows; `ExpCmplx` is the complex exponential.
 
 The evaluation has up to three sub-stages.
 
@@ -223,6 +223,7 @@ For now it still uses a `BootstrappingPlan` containing an EvalMod plan because E
 After an unsplit CoeffsToSlots, the `N` coefficients sit in `N/2` complex slots `z_j = c_j + i·c_{j+N/2}`, and EvalMod's real polynomial runs once per half. The conjugate-invariant (CI) ring of degree `N` has `N` real slots, so one EvalMod there reduces them all (`BootstrappingPlan::with_eval_mod_ring(EvalModRing::ConjugateInvariant { .. })`, S2C-first only).
 The ciphertext is embedded in the standard ring of degree `2N` as `z(X²)`, which holds each slot twice, multiplied by `u` (`1` on one copy, `−i` on the other) and traced onto the CI ring with a key switch, which leaves `c_j` and `c_{j+N/2}` in two real slots. After EvalMod on the CI ring, the result is embedded back and multiplied by `v` (`2` and `2i`), and its even coefficients, back at degree `N`, pair the halves again as `r_j + i·r_{j+N/2}`. The two products consume the scales of `u` and `v`; the trace and embedding keys are of degree `2N`.
 The product by `u` can instead be folded into the last CoeffsToSlots factor (`CIConversion::Folded`). Writing `u = u_e(X²) + X·u_o(X²)`, `u·z(X²) = (u_e·z)(X²) + X·(u_o·z)(X²)`, where `u_e·z` and `u_o·z` are slot-wise products at degree `N`: the last factor runs twice from the same baby steps, scaled by the slots of `u_e`, `(1 − i)/2`, and of `u_o`, `(1 + i)/(2ω_j)` at the root `ω_j` of slot `j`. The fold costs no level, which narrows the raised width and so every key, at the price of the second pass over the factor. `v` does not fold: nothing linear follows EvalMod in the S2C-first pipeline.
+A third option, `CIConversion::FusedButterfly { log_delta }`, fuses the final radix-2 butterfly of `CoeffsToSlots` (`rot = 0, +1, −1`) directly with `u` into three pre-weighted degree-`2N` trace keys (`GLWECIWeightedTracePrepared`) and pre-multiplies the degree-`2N` return embedding key by `v` (`GLWECIWeightedEmbedPrepared`), removing the last butterfly from `CoeffsToSlots` and avoiding online degree-`2N` plaintext products at both CI boundaries.
 `ckks_bootstrap` runs it on one module of degree exactly `2N`, which serves both rings: the conversions at degree `2N`, and the stages and EvalMod at degree `N`, on the conjugate-invariant ring for EvalMod. The context comes from `BootstrappingContextPrepared::compile` and the keys from `generate_keys` and `prepare`, on that one module: no conjugation key, a tensor key of a CI secret, and the conversion keys, all checked at entry, as are the module's degree and its one arena against `ckks_bootstrap_tmp_bytes`.
 
 ## Pipeline order and EvalRound+
@@ -320,14 +321,14 @@ let bootstrap_layout = preset.bootstrap_layout();
 Presets are named by what they offer, one token per axis: `n{log_n}_d{log_delta}_k{output_k}_p{log2_precision}_{circuit}`, i.e. ring-degree exponent, input scale exponent, output width in bits, guaranteed output precision in bits, and circuit (`c2s` for C2S-first, `s2c` for S2C-first), followed by a suffix per further technique: `ffr` for the first CoeffsToSlots factor on the raise, `ci` for EvalMod on the conjugate-invariant ring and `factored` for the maps of a replicated layout factored into DFT and placement factors.
 All output layouts use the input scale. The net usable budget is `output_k - input_k`: the application must stop consuming at `input_k`.
 This matters for S2C-first presets: their SlotsToCoeffs runs before ModUp on the application's width, so `input_k` includes that consumption and a larger tail of the output is reserved than for a C2S-first preset; compare presets across circuits by their usable budget, never by `k`.
-The presets of the full layout take inputs at scale `2^35` and use an optimized Han–Ki EvalMod, but for `n16_d35_k685_p19_s2c_ffr_ci_subring`, which uses `CompactCos` (those of a replicated layout are in [its guide](replicated.md#presets)):
+The presets of the full layout take inputs at scale `2^35` and use an optimized Han–Ki EvalMod, but for `n16_d35_k685_p19_s2c_ffr_ci_subring`, which uses `CompactCosScaled` (those of a replicated layout are in [its guide](replicated.md#presets)):
 
 | Constructor | Pipeline | Input `k` | Output `k` | Minimum precision | Net usable bits (levels) | Bootstrap `k` |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | `n15_d35_k180_p18_c2s` | C2S-first | 40 | 180 | 18 bits | 140 (4) | 780 |
 | `n16_d35_k636_p20_c2s` | C2S-first | 41 | 636 | 20 bits | 595 (17) | 1381 |
 | `n16_d35_k733_p20_s2c` | S2C-first | 138 | 733 | 20 bits | 595 (17) | 1353 |
-| `n16_d35_k685_p19_s2c_ffr_ci_subring` | S2C-first, EvalMod on the CI ring | 160 | 685 | 19 bits | 525 (15) | 1383 |
+| `n16_d35_k685_p19_s2c_ffr_ci_subring` | S2C-first, EvalMod on the CI ring | 153 | 685 | 19 bits | 532 (15) | 1283 |
 
 `n16_d35_k685_p19_s2c_ffr_ci_subring` is the fastest preset.
 Against `n16_d35_k733_p20_s2c` it gives up one bit of precision and two levels for faster bootstrapping and a smaller key set.
@@ -356,25 +357,19 @@ The widest accumulations are the giant-step passes of the transforms: an output 
 The test and benchmark runner takes, for a failure probability of `2^-128` per bootstrap, radix 53 on NTT4x30, 56 on NTT3x42 and 17 on FFT64, and for a preset with EvalMod on the CI ring 52 on NTT4x30 and 14 on FFT64. At 56 the logN15 preset's high-modulus keys reach its dense-secret bound exactly. Below the nominal radix it caps the high-modulus digits at 7 limbs: at FFT64's radix the keys of the raised width take digits of 2 limbs for logN15 and 7 for logN16, and the dense-to-sparse key of a full-degree secret takes a digit of 1 limb.
 A plan can leave the first CoeffsToSlots factor to the modulus raise (`DFTPlan::with_first_factor_on_raise`, `BootstrappingPreset::with_first_factor_on_raise`). A raised ciphertext is small until its first key switch, so a plaintext product followed by a division keeps it at the same precision: the factor consumes no modulus, and the raised width drops by one CoeffsToSlots scale. By default each diagonal's term is rotated with no key and switched to the dense secret by a switching key of its own, from the rotated raise secret, whose rows sit under the term's few limbs and end at the width the raise works at, at least 16 guard bits above the raised width and rounded up to a limb (`k_offset`); the sparse-to-dense switch is not used and its key is not generated (`EncapsulationKeysLayout::sparse_to_dense` is `None`). The switches are summed in the transform domain and rounded once. The technique follows ePrint 2025/1403.
 Applied to `n16_d35_k636_p20_c2s` with the CoeffsToSlots schedule `[(3, 1), (6, 512), (6, 8)]`, it lowers the raised width by 51 bits, from 1381 to 1330, but its eight first-factor keys and the 60 rotation keys of two six-layer factors grow the key set only from 7380 to 7388 MiB, and a bootstrap takes about 6% longer on the NEON Rayon backend.
-`n16_d35_k685_p19_s2c_ffr_ci_subring` combines it with a `CompactCos` EvalMod on the CI ring, three CoeffsToSlots factors of 3, 3 and 4 layers at scale `2^48` after the raise, `u` and `v` at `2^46` and `2^38`, and four SlotsToCoeffs factors at `2^28`.
-The raised width drops from 1,431 to 1,383 bits and the key coefficients from 5,351 to 4,391 MiB.
+`n16_d35_k685_p19_s2c_ffr_ci_subring` combines an 8-layer public-FFT grouped first-factor raise (`GroupedPublicFftPlan` + `GLWEKeyswitchBatch` over 64 subring-coset representatives), two wide centered-BSGS `CoeffsToSlots` factors of 3 and 4 layers at scale `2^43` (`c2s_guard_bits = 4`, 12 rotation keys total), `CIConversion::FusedButterfly { log_delta: 45 }` with `post: Product { log_delta: 32 }` (fusing the final C2S butterfly into 3 weighted degree-`2N` trace keys and pre-multiplying the return embedding key by `v`), `EvalModType::CompactCosScaled([52, 58, 58, 58, 54, 51, 50, 50])` on the CI ring, pre-S2C input amplification (`input_log_amplify = 2`), and 3-stage direct weighted-key `SlotsToCoeffs` (`[(5, 7), (5, 224), (5, 4096)]`, `s2c_log_delta = 35`).
+The raised width drops to 1,283 bits (`input_k = 153`, `output_k = 685`, 15 usable 35-bit levels), and all prepared bootstrapping keys plus a `dsize = 3, k = 685` symmetric multiplication key fit in 9.08 GiB on `NTT4x30AvxRayon` (241 logical keys).
 
 With `with_log_subring_gap(s)` on full slots, first-factor rotations that agree on the ephemeral secret `u(X^(2^s))` share a return key (ePrint 2026/3333).
-The raise sums both columns of each group and normalizes at the small width before switching.
-The CI preset uses `s = 2` and keeps all 32,768 slots.
-Its 48-bit inbound switch uses eight 6-bit digits and a 14-bit guard, meeting the 62-bit bound for a weight-32 secret at degree 16,384.
+The CI subring preset uses `s = 2` (`u(X^4)`, degree 16,384, weight 32) and keeps all 32,768 slots.
+Its 48-bit inbound switch uses five 10-bit digits and an 11-bit guard (61 bits total), meeting the 62-bit bound of `rlwe-params` v0.3.0 for a weight-32 secret at degree 16,384.
 The table gives estimates for individual sample distributions, without a joint security proof for related evaluation keys.
-The first two layers use four rotations that fix the secret, so the raise prepares their normalized sum without switching.
-The next three layers switch the identity and seven pairs of rotations differing by 8,192 slots, for 19 products and eight switches overall.
-The two passes need `54 + 21 + 2 × (16 + 4 + 2) + 2 + 1 = 122` bits for the lift, guard, products and group sums, rounded to three 52-bit limbs.
-Use `with_split_first_factor(false)` to merge the two passes at the same scales, with 32 products and eight switches.
-Changing the CoeffsToSlots schedule or scale, secret gap, or EvalMod type or interval also restores the merged pass on the preset.
-Use `with_split_first_factor(true)` after these changes to select the split again, then regenerate keys and remeasure precision because the split adds a rounding step.
+When `grouped_public_fft_raise` is active, the raise projects the small ciphertext onto all 64 coset groups in a single public-FFT pass and switches them together via `GLWEKeyswitchBatch`; preset re-derivations (`with_power_of_two_keys`, `with_scales`, `with_eval_mod_polynomial`, `with_output_k`, `with_log_subring_gap`, `with_split_first_factor`, `with_base2k`, `with_backend_base2k`) fall back cleanly to standard rotation keys, non-grouped raise, or standard CI conversions whenever a specialized option no longer applies.
 On [factored replicated layouts](replicated.md#bootstrapping), the secret gap instead removes trace rotations.
 
 `with_power_of_two_keys` re-derives a preset with its transforms evaluated with the keys of power-of-two rotations only (`DFTPlan::with_power_of_two_keys`, the `BsgsPowersOfTwo` schedule of [Linear transformations](linear_transformation.md#split-strategies)), at the same widths.
 Each kept key switches the rotations of one pass together, and a product goes through more key switches.
-`n16_d35_k685_p19_s2c_ffr_ci_subring` then takes 20 rotation keys instead of 36, 2336 MiB of them instead of 3768.
+On `n16_d35_k685_p19_s2c_ffr_ci_subring`, `with_power_of_two_keys` falls back from centered C2S groups to power-of-two rotation keys while preserving precision above the 19-bit target.
 Power-of-two keys are usually slower on the CPU backends and faster on the GPU backends: use them on a GPU, and keep the preset's own keys on a CPU.
 The test and benchmark runners run every preset both ways, the power-of-two variant under the preset's name with a `+pow2` suffix.
 The advertised precision is the minimum slot-wise precision measured on the reference vector at the nominal shape with `f64` DFT matrices; `test_suite::presets::bootstrapping_presets_meet_precision` (registered as an ignored test by the backend crates) and the `ckks_bootstrapping` benchmark assert the measurement against it on exact backends.
@@ -385,9 +380,11 @@ Four key roles are used:
 | Key | Role |
 | --- | --- |
 | `rotation_keys` | Automorphism keys for the DFT rotations, read off the compiled matrices, and the Galois `−1` automorphism of the split real/imaginary transform |
-| `tensor_key` | Relinearization key for the EvalMod range-extension squarings |
+| `tensor_key` / `ci_tensor_key` | Relinearization key for EvalMod's `ct × ct` products on the standard or conjugate-invariant ring |
 | `encapsulation_keys` | Optional `denseToSparse` / `sparseToDense` pair for sparse-secret encapsulation, with no `sparseToDense` key when the first CoeffsToSlots factor is on the raise |
-| `first_factor_keys` | With the first CoeffsToSlots factor on the raise, one switching key per distinct rotation of the raise secret, indexed by the representatives in `BootstrappingPlan::first_factor_galois` |
+| `first_factor_keys` / `first_factor_batch` | With the first CoeffsToSlots factor on the raise, one switching key per distinct rotation of the raise secret, or a prepared `GLWEKeyswitchBatchPrepared` when `grouped_public_fft_raise` is enabled |
+| `direct_s2c_stages` | Optional weighted-key `GLWEDirectLinearStage` rows replacing `SlotsToCoeffs` rotation keys when `s2c_direct` is enabled |
+| `conversion_keys` / `fused_ci_conversion` | Degree-`2N` trace and return-embedding keys for CI EvalMod, or three pre-weighted trace keys plus one pre-weighted return key under `CIConversion::FusedButterfly` |
 
 Keys shaped by use cover the widths of the bootstrap they were laid out for. `ckks_bootstrap` runs at the width of `ct_out` and checks every rotation key and the tensor key at the widths that width sets before it starts, so a wider output fails up front, with the key source's refusal as the error's source.
 

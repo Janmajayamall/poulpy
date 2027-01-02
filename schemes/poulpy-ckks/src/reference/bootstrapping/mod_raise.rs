@@ -1,27 +1,31 @@
 //! The modulus raise, with the sparse-secret encapsulation around it.
 
 use poulpy_core::{
-    GLWEBytesOf, GLWECopy, GLWEKeyswitch, GLWEShift, ScratchArenaTakeGLWE,
+    GLWEBytesOf, GLWECopy, GLWEKeyswitch, GLWEKeyswitchBatch, GLWENormalize, GLWEShift, ScratchArenaTakeGLWE,
     layouts::{
         GGLWEInfos, GLWEInfos, GLWELayout, GLWEPlaintextInfos, GLWEToBackendMut, GLWEToBackendRef, LWEInfos,
         prepared::{GGLWEPreparedBackendRef, GGLWEPreparedToBackendRef},
     },
 };
-use poulpy_hal::layouts::{Backend, Module, ScratchArena};
+use poulpy_hal::{
+    api::ScratchArenaTakeVecZnx,
+    layouts::{Backend, Module, ScratchArena, Standard, VecZnxToBackendMut, VecZnxToBackendRef},
+};
 
 use crate::{
     CKKSCtBounds, CKKSInfos, CKKSLayout, CKKSResult as Result, GLWEPlaintextMeta, Scale, SetCKKSInfos,
     api::CKKSPow2Ops,
     ckks_ensure, ckks_ensure_operand,
     layouts::{
-        BootstrappingKeysLayout, BootstrappingLinearKeys, CKKSModRaiseInfos, CKKSRightOperandPrepared, ModRaiseFirstFactor,
+        BootstrappingKeysLayout, BootstrappingLinearKeys, CKKSModRaiseInfos, CKKSRightOperandPrepared, GroupedPublicFftPlan,
+        ModRaiseFirstFactor,
         bootstrapping::bootstrap_layouts,
         validation::{
             check_encapsulated_raise, check_offset_raise, check_raise_widths, ensure_encapsulation, ensure_mod_up_widens,
             ensure_one_base2k, ensure_one_degree, ensure_rank_one, offset_key_window,
         },
     },
-    oep::{CKKSEncapsulatedModUpImpl, CKKSModUpFirstFactorImpl},
+    oep::{CKKSEncapsulatedModUpImpl, CKKSEncodingImpl, CKKSModUpFirstFactorImpl},
 };
 
 /// Scratch of the raise of `in_layout` to `boot_layout`: the lift and the shift, then under encapsulation, between
@@ -35,7 +39,7 @@ fn raise_tmp_bytes<BE, P>(
 ) -> usize
 where
     BE: Backend + CKKSEncapsulatedModUpImpl + CKKSModUpFirstFactorImpl,
-    Module<BE>: GLWEShift<BE> + CKKSPow2Ops<BE>,
+    Module<BE>: GLWEShift<BE> + GLWEKeyswitch<BE> + GLWENormalize<BE> + GLWEKeyswitchBatch<BE> + CKKSPow2Ops<BE>,
     P: CKKSModRaiseInfos<BE>,
 {
     let mut bytes = module.glwe_shift_tmp_bytes(boot_layout.size());
@@ -66,6 +70,19 @@ where
             key,
         ));
     }
+    if let (Some(grouped), Some(key)) = (plan.grouped_public_fft_plan(), &keys_layout.first_factor_key) {
+        let n = boot_layout.n().as_usize();
+        let rows = grouped.num_rows();
+        let live = boot_layout.max_size();
+        let d2s = keys_layout.encapsulation.as_ref().map_or(0, |encaps| {
+            module.glwe_keyswitch_tmp_bytes(in_layout, in_layout, &encaps.dense_to_sparse)
+        });
+        let norm = module.glwe_normalize_tmp_bytes();
+        let masks_bytes = BE::scratch_aligned(BE::vec_znx_bytes_of(n, rows, 1));
+        let body_bytes = BE::scratch_aligned(BE::vec_znx_bytes_of(n, 1, live));
+        let batch_eval = module.glwe_keyswitch_batch_eval_tmp_bytes(boot_layout, key, rows);
+        bytes = bytes.max(d2s).max(norm).max(masks_bytes + body_bytes + batch_eval);
+    }
     bytes
 }
 
@@ -82,7 +99,7 @@ pub trait CKKSModRaiseReference<BE: Backend>: std::borrow::Borrow<Module<BE>> {
     ) -> usize
     where
         BE: CKKSEncapsulatedModUpImpl + CKKSModUpFirstFactorImpl,
-        Module<BE>: GLWEShift<BE> + CKKSPow2Ops<BE>,
+        Module<BE>: GLWEShift<BE> + GLWEKeyswitch<BE> + GLWENormalize<BE> + GLWEKeyswitchBatch<BE> + CKKSPow2Ops<BE>,
         R: CKKSCtBounds,
         A: CKKSCtBounds,
         P: CKKSModRaiseInfos<BE>,
@@ -102,8 +119,9 @@ pub trait CKKSModRaiseReference<BE: Backend>: std::borrow::Borrow<Module<BE>> {
         scratch: &mut ScratchArena<'_, BE>,
     ) -> Result<()>
     where
-        BE: CKKSEncapsulatedModUpImpl + CKKSModUpFirstFactorImpl,
-        Module<BE>: GLWECopy<BE> + GLWEShift<BE> + GLWEKeyswitch<BE> + CKKSPow2Ops<BE>,
+        BE: CKKSEncapsulatedModUpImpl + CKKSModUpFirstFactorImpl + CKKSEncodingImpl<f64, Standard>,
+        Module<BE>:
+            GLWECopy<BE> + GLWEShift<BE> + GLWEKeyswitch<BE> + GLWENormalize<BE> + GLWEKeyswitchBatch<BE> + CKKSPow2Ops<BE>,
         R: GLWEToBackendMut<BE> + GLWEToBackendRef<BE> + CKKSCtBounds + SetCKKSInfos,
         A: GLWEToBackendMut<BE> + GLWEToBackendRef<BE> + CKKSCtBounds + SetCKKSInfos,
         P: CKKSModRaiseInfos<BE>,
@@ -116,15 +134,15 @@ pub trait CKKSModRaiseReference<BE: Backend>: std::borrow::Borrow<Module<BE>> {
         ensure_rank_one(OP, a, res)?;
         ensure_one_degree(OP, module.n(), a, res)?;
         ensure_one_base2k(OP, a, res)?;
+        let has_first_factor = plan.first_factor().is_some() || plan.grouped_public_fft_plan().is_some();
         ckks_ensure_operand!(
             OP,
-            !raise.first_factor_on_raise || plan.first_factor().is_some(),
+            !raise.first_factor_on_raise || has_first_factor,
             "the plan moves the first CoeffsToSlots factor onto the raise, and no prepared factor comes with it"
         );
         ckks_ensure_operand!(
             OP,
-            raise.log_gap == 0
-                || (raise.lift.is_none() && plan.first_factor().is_some() && raise.sparse_secret_hamming_weight.is_some()),
+            raise.log_gap == 0 || (raise.lift.is_none() && has_first_factor && raise.sparse_secret_hamming_weight.is_some()),
             "a gap takes an S2C-first raise with the first factor on it and a sparse secret"
         );
         ensure_encapsulation(OP, keys, raise)?;
@@ -141,7 +159,18 @@ pub trait CKKSModRaiseReference<BE: Backend>: std::borrow::Borrow<Module<BE>> {
         }
         let (slots, log_sparsity) = (a.slots(), a.log_sparsity());
         let log_modulus_in = a.k().as_usize();
-        mod_raise_body(module, res, a, lift_bits, scale_up, plan.first_factor(), raise, keys, scratch)?;
+        mod_raise_body(
+            module,
+            res,
+            a,
+            lift_bits,
+            scale_up,
+            plan.first_factor(),
+            plan.grouped_public_fft_plan(),
+            raise,
+            keys,
+            scratch,
+        )?;
         let scale = match &raise.lift {
             Some(lift) => res.log_delta() + lift.log_msg_ratio,
             None => log_modulus_in + raise.c2s_guard_bits,
@@ -205,13 +234,14 @@ fn mod_raise_body<BE, Dst, Src, K>(
     lift_bits: usize,
     scale_up: usize,
     first_factor: Option<&ModRaiseFirstFactor<CKKSRightOperandPrepared<BE>>>,
+    grouped_plan: Option<&GroupedPublicFftPlan>,
     raise: &crate::layouts::ModRaisePlan,
     keys: &K,
     scratch: &mut ScratchArena<'_, BE>,
 ) -> Result<()>
 where
-    BE: Backend + CKKSEncapsulatedModUpImpl + CKKSModUpFirstFactorImpl,
-    Module<BE>: GLWECopy<BE> + GLWEShift<BE> + GLWEKeyswitch<BE> + CKKSPow2Ops<BE>,
+    BE: Backend + CKKSEncapsulatedModUpImpl + CKKSModUpFirstFactorImpl + CKKSEncodingImpl<f64, Standard>,
+    Module<BE>: GLWECopy<BE> + GLWEShift<BE> + GLWEKeyswitch<BE> + GLWENormalize<BE> + GLWEKeyswitchBatch<BE> + CKKSPow2Ops<BE>,
     K: BootstrappingLinearKeys<BE>,
     Dst: GLWEToBackendMut<BE> + GLWEToBackendRef<BE> + CKKSCtBounds + SetCKKSInfos,
     Src: GLWEToBackendMut<BE> + GLWEToBackendRef<BE> + CKKSCtBounds + SetCKKSInfos,
@@ -224,6 +254,50 @@ where
         let mut meta = src.meta();
         meta.scale = Scale::Log(log_delta + lift_bits);
         src.set_meta(meta);
+    }
+
+    // Grouped public-FFT first-factor raise under an ephemeral subring secret:
+    // switch to the sparse subring secret, project body and mask restrictions in
+    // the complex slot domain, then run one batched single-digit key-switch dot product.
+    if let Some(grouped) = grouped_plan {
+        if let Some((dense_to_sparse, _)) = keys.encapsulation_keys() {
+            module.glwe_keyswitch_assign(src, &dense_to_sparse.to_backend_ref(), scratch);
+        }
+        if !src.to_backend_ref().is_canonical() {
+            module.glwe_normalize_assign(src, scratch);
+        }
+        let batch = keys
+            .first_factor_batch()
+            .expect("first-factor batch keys validated by check_raise_widths");
+        let n = dst.n().as_usize();
+        let rows = grouped.num_rows();
+        let base2k = dst.base2k().as_usize();
+        let k_large = dst.k().as_usize();
+        let k_small = src.k().as_usize();
+        let live = k_large.div_ceil(base2k);
+        return scratch.scope(|scratch| {
+            let (mut masks, scratch) = scratch.take_vec_znx_scratch::<Standard>(n, rows, 1);
+            let (mut body_addend, mut rest) = scratch.take_vec_znx_scratch::<Standard>(n, 1, live);
+            grouped.apply_into(
+                module,
+                src.to_backend_ref().data(),
+                k_small,
+                scale_up,
+                base2k,
+                k_large,
+                &mut masks.to_backend_mut(),
+                &mut body_addend.to_backend_mut(),
+            )?;
+            module.glwe_keyswitch_batch_eval(
+                dst,
+                k_large.into(),
+                &masks.to_backend_ref(),
+                Some(&body_addend.to_backend_ref()),
+                batch,
+                &mut rest,
+            );
+            Ok(())
+        });
     }
 
     // A first CoeffsToSlots factor left to the raise is applied here, on the

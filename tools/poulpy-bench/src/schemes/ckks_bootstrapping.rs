@@ -50,7 +50,7 @@ fn runner_ckks_bootstrapping<BE, BC>(
     setup: impl Fn(BootstrappingPreset) -> BootstrappingPresetRun<BE, BC>,
     record: Option<Record<'_>>,
 ) where
-    BE: Backend<ZnxWord = i64> + HostStaged + 'static,
+    BE: Backend<ZnxWord = i64> + poulpy_ckks::oep::CKKSEncodingImpl<f64, poulpy_hal::layouts::Standard> + HostStaged + 'static,
     BC: TestContextBackend + 'static,
     Module<BE>: CKKSDFTMatrixPreparedFactory<BE> + PresetRunModule<BE>,
     Module<BC>: TestContextModule<BC> + CKKSEncodingOps<BC, f64>,
@@ -153,7 +153,11 @@ where
 /// ciphertexts come from the client backend `BC`. The timed region is the bootstrap on `BE`, synchronized.
 pub fn bench_ckks_bootstrapping_with_client<BE, BC>(c: &mut Criterion<WallTime>)
 where
-    BE: Backend<ZnxWord = i64> + HostStaged + MaxBase2k + 'static,
+    BE: Backend<ZnxWord = i64>
+        + poulpy_ckks::oep::CKKSEncodingImpl<f64, poulpy_hal::layouts::Standard>
+        + HostStaged
+        + MaxBase2k
+        + 'static,
     BC: TestContextBackend + 'static,
     Module<BE>: CKKSDFTMatrixPreparedFactory<BE> + PresetRunModule<BE> + CKKSDFTOps<BE> + GLWECIKeyPreparedFactory<BE>,
     Module<BE>: CKKSEncodingOps<BE, f64, ConjugateInvariant> + GLWETensorKeyPreparedFactory<BE, ConjugateInvariant>,
@@ -181,7 +185,11 @@ pub fn bench_ckks_bootstrapping_replayed_with_client<BE, BC>(
     c: &mut Criterion<WallTime>,
     record: impl Fn(&str, &str, Box<dyn FnMut()>) -> Box<dyn FnMut()>,
 ) where
-    BE: Backend<ZnxWord = i64> + HostStaged + MaxBase2k + 'static,
+    BE: Backend<ZnxWord = i64>
+        + poulpy_ckks::oep::CKKSEncodingImpl<f64, poulpy_hal::layouts::Standard>
+        + HostStaged
+        + MaxBase2k
+        + 'static,
     BC: TestContextBackend + 'static,
     Module<BE>: CKKSDFTMatrixPreparedFactory<BE> + PresetRunModule<BE> + CKKSDFTOps<BE> + GLWECIKeyPreparedFactory<BE>,
     Module<BE>: CKKSEncodingOps<BE, f64, ConjugateInvariant> + GLWETensorKeyPreparedFactory<BE, ConjugateInvariant>,
@@ -201,7 +209,11 @@ pub fn bench_ckks_bootstrapping_replayed_with_client<BE, BC>(
 
 fn bootstrapping_group<BE, BC>(c: &mut Criterion<WallTime>, name: &str, record: Option<Record<'_>>)
 where
-    BE: Backend<ZnxWord = i64> + HostStaged + MaxBase2k + 'static,
+    BE: Backend<ZnxWord = i64>
+        + poulpy_ckks::oep::CKKSEncodingImpl<f64, poulpy_hal::layouts::Standard>
+        + HostStaged
+        + MaxBase2k
+        + 'static,
     BC: TestContextBackend + 'static,
     Module<BE>: CKKSDFTMatrixPreparedFactory<BE> + PresetRunModule<BE> + CKKSDFTOps<BE> + GLWECIKeyPreparedFactory<BE>,
     Module<BE>: CKKSEncodingOps<BE, f64, ConjugateInvariant> + GLWETensorKeyPreparedFactory<BE, ConjugateInvariant>,

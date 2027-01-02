@@ -40,13 +40,19 @@ pub enum CIConversion {
     /// the odd part of the plaintext: no product and no budget. Only `u`, into
     /// the last CoeffsToSlots factor.
     Folded,
+    /// Fuses the final 1-layer radix-2 butterfly of CoeffsToSlots (`rot = 0, +1, -1`) directly
+    /// with `u` into three weighted degree-`2N` trace keys (`galois(0), galois(1), galois(-1)`)
+    /// and pre-multiplies the degree-`2N` return embedding key by `v`, avoiding online degree-`2N`
+    /// NTTs and dropping the last butterfly from CoeffsToSlots. Consumes `log_delta` bits.
+    /// Only valid for `pre`.
+    FusedButterfly { log_delta: usize },
 }
 
 impl CIConversion {
     /// Budget the conversion consumes.
     pub fn consumed_bits(&self) -> usize {
         match *self {
-            Self::Product { log_delta } => log_delta,
+            Self::Product { log_delta } | Self::FusedButterfly { log_delta } => log_delta,
             Self::Folded => 0,
         }
     }
@@ -84,11 +90,13 @@ pub struct EvalModCIPrepared<BE: Backend, F> {
 }
 
 impl<BE: Backend, F> EvalModCIPrepared<BE, F> {
-    /// Bits the conversion before EvalMod consumes: the scale of `u`, or of the CoeffsToSlots factor it folds into.
+    /// Bits the conversion before EvalMod consumes: the scale of `u`, of the CoeffsToSlots factor it folds into,
+    /// or of the fused final-butterfly trace diagonals.
     pub(crate) fn pre_consumed_bits(&self) -> usize {
         match &self.pre.0 {
             CIPreForm::Product(u) => u.log_delta(),
             CIPreForm::Folded { even, .. } => even.first_diagonal_plaintext().map_or(0, LtDiagonalMeta::lt_log_scale),
+            CIPreForm::FusedButterfly { log_delta } => *log_delta,
         }
     }
 
@@ -119,6 +127,9 @@ pub(crate) enum CIPreForm<BE: Backend> {
         /// The schedules of `even` and `odd`.
         plans: Box<[LinearTransformationPlan; 2]>,
     },
+    FusedButterfly {
+        log_delta: usize,
+    },
 }
 
 impl<BE: Backend> CIPrePrepared<BE> {
@@ -126,7 +137,7 @@ impl<BE: Backend> CIPrePrepared<BE> {
     pub fn product(&self) -> Option<&CKKSPlaintextOwned<BE>> {
         match &self.0 {
             CIPreForm::Product(u) => Some(u),
-            CIPreForm::Folded { .. } => None,
+            CIPreForm::Folded { .. } | CIPreForm::FusedButterfly { .. } => None,
         }
     }
 
@@ -136,9 +147,15 @@ impl<BE: Backend> CIPrePrepared<BE> {
     /// The CoeffsToSlots matrix of the context then holds the other factors.
     pub fn folded(&self) -> Option<[&LinearTransformationPrepared<BE>; 2]> {
         match &self.0 {
-            CIPreForm::Product(_) => None,
+            CIPreForm::Product(_) | CIPreForm::FusedButterfly { .. } => None,
             CIPreForm::Folded { even, odd, .. } => Some([even, odd]),
         }
+    }
+
+    /// Whether the pre-EvalMod conversion uses fused final-butterfly weighted trace keys
+    /// ([`CIConversion::FusedButterfly`]).
+    pub fn is_fused_butterfly(&self) -> bool {
+        matches!(self.0, CIPreForm::FusedButterfly { .. })
     }
 }
 
@@ -154,6 +171,10 @@ pub(super) enum CIPre<BE: Backend> {
     Product(CKKSPlaintextOwned<BE>),
     /// The even and odd factors, in a matrix of the CoeffsToSlots plan.
     Folded(DFTMatrix<BE, Encode, Split>),
+    /// Fused final-butterfly trace diagonals (baked into prepared conversion keys).
+    FusedButterfly {
+        log_delta: usize,
+    },
 }
 
 impl<BE: Backend, F> EvalModCI<BE, F> {
@@ -177,10 +198,98 @@ impl<BE: Backend, F> EvalModCI<BE, F> {
                     let plans = Box::new([even.index(), odd.index()]);
                     CIPrePrepared(CIPreForm::Folded { even, odd, plans })
                 }
+                CIPre::FusedButterfly { log_delta } => CIPrePrepared(CIPreForm::FusedButterfly { log_delta }),
             },
             post: self.post,
         })
     }
+}
+
+/// Gain carried by the post-EvalMod return plaintext `v` on the conjugate-invariant ring:
+/// `2.0` when `input_log_amplify == 0` (restoring the factor of 2 of the conjugate pair), or
+/// `2.0 * RESPONSE / AMPLIFY` when `input_log_amplify > 0` amplifies the input before ModUp and
+/// compensates 80% of the leading cubic sine nonlinearity across `[-1, 1]`.
+pub(crate) fn ci_post_gain(input_log_amplify: usize, log_msg_ratio: usize) -> f64 {
+    if input_log_amplify == 0 {
+        return 2.0;
+    }
+    let amplify = (1u64 << input_log_amplify) as f64;
+    let ratio = (1u64 << log_msg_ratio) as f64 / amplify;
+    let tau_over_ratio = std::f64::consts::TAU / ratio;
+    let response = 1.0 + 0.8 * (tau_over_ratio * tau_over_ratio) / 6.0;
+    2.0 * response / amplify
+}
+
+/// Encodes `v` (`post_gain` on slots `0..N/2`, `i * post_gain` on slots `N/2..N`) at degree `2N`
+/// (`module.n()`), scale `2^post_log_delta`, and radix `base2k`.
+pub(crate) fn encode_ci_post_plaintext<BE, F>(
+    module: &Module<BE>,
+    base2k: Base2K,
+    post_log_delta: usize,
+    post_gain: f64,
+    scratch: &mut ScratchArena<'_, BE>,
+) -> Result<CKKSPlaintextOwned<BE>>
+where
+    BE: Backend,
+    F: CKKSEncodingScalar,
+    Module<BE>: CKKSEncodingOps<BE, F>,
+{
+    let half = module.n() / 4;
+    let (mut re, mut im) = (vec![F::zero(); 2 * half], vec![F::zero(); 2 * half]);
+    re[..half].fill(F::from_f64(post_gain).unwrap());
+    im[half..].fill(F::from_f64(post_gain).unwrap());
+    let headroom = 2 + usize::from(post_gain > 1.0);
+    let mut pt = module.ckks_plaintext_alloc_from_slots(2 * half, base2k, (post_log_delta + headroom).into());
+    pt.set_meta(GLWEPlaintextMeta {
+        scale: Scale::Log(post_log_delta),
+        slots: SlotsKind::Complex,
+        log_sparsity: 0,
+        slot_layout: crate::SlotLayout::Full,
+    });
+    module.ckks_encode_all_slots_host_with_role(&mut pt, &re, &im, EncodingRole::CONSTANT, scratch)?;
+    Ok(pt)
+}
+
+/// Encodes one of the three degree-`2N` fused final-butterfly trace diagonals (`shift in {0, 1, -1}`),
+/// composing the final 1-layer radix-2 butterfly (with its `1/2` normalization) with `u` (`1` on
+/// slots `0..N/2`, `-i` on slots `N/2..N`) at scale `2^pre_log_delta`.
+pub(crate) fn encode_ci_fused_trace_diagonal<BE, F>(
+    module: &Module<BE>,
+    base2k: Base2K,
+    pre_log_delta: usize,
+    shift: i64,
+    scratch: &mut ScratchArena<'_, BE>,
+) -> Result<CKKSPlaintextOwned<BE>>
+where
+    BE: Backend,
+    F: CKKSEncodingScalar,
+    Module<BE>: CKKSEncodingOps<BE, F>,
+{
+    let slots = module.n() / 2;
+    let half = slots / 2;
+    let mut re = vec![F::zero(); slots];
+    let mut im = vec![F::zero(); slots];
+    let h = std::f64::consts::FRAC_1_SQRT_2 * 0.5;
+    for j in 0..slots {
+        let (x, y) = match (shift, j & 1) {
+            (0 | 1, 0) => (0.5, 0.0),
+            (0, 1) => (-h, h),
+            (-1, 1) => (h, -h),
+            _ => (0.0, 0.0),
+        };
+        let (rx, ry) = if j < half { (x, y) } else { (y, -x) };
+        re[j] = F::from_f64(rx).unwrap();
+        im[j] = F::from_f64(ry).unwrap();
+    }
+    let mut pt = module.ckks_plaintext_alloc_from_slots(slots, base2k, (pre_log_delta + 2).into());
+    pt.set_meta(GLWEPlaintextMeta {
+        scale: Scale::Log(pre_log_delta),
+        slots: SlotsKind::Complex,
+        log_sparsity: 0,
+        slot_layout: crate::SlotLayout::Full,
+    });
+    module.ckks_encode_all_slots_host_with_role(&mut pt, &re, &im, EncodingRole::CONSTANT, scratch)?;
+    Ok(pt)
 }
 
 impl<BE: Backend, F: CKKSEncodingScalar> EvalModCI<BE, F> {
@@ -192,6 +301,7 @@ impl<BE: Backend, F: CKKSEncodingScalar> EvalModCI<BE, F> {
         base2k: Base2K,
         eval_mod: EvalModPlan,
         [pre, post]: [CIConversion; 2],
+        input_log_amplify: usize,
         coeffs_to_slots: &DFTPlan,
         scratch: &mut ScratchArena<'_, BE>,
     ) -> Result<Self>
@@ -201,29 +311,25 @@ impl<BE: Backend, F: CKKSEncodingScalar> EvalModCI<BE, F> {
     {
         // Slot `j` of degree `N` is slot `j` and slot `j + N/2` of degree `2N`.
         let half = module.n() / 4;
-        let mut pair = |modulus: f64, second: f64, log_delta: usize| {
-            let (mut re, mut im) = (vec![F::zero(); 2 * half], vec![F::zero(); 2 * half]);
-            re[..half].fill(F::from_f64(modulus).unwrap());
-            im[half..].fill(F::from_f64(modulus * second).unwrap());
-            // Values of modulus one take two bits above the scale, of modulus two three.
-            let headroom = 2 + usize::from(modulus > 1.0);
-            let mut pt = module.ckks_plaintext_alloc_from_slots(2 * half, base2k, (log_delta + headroom).into());
-            pt.set_meta(GLWEPlaintextMeta {
-                scale: Scale::Log(log_delta),
-                slots: SlotsKind::Complex,
-                log_sparsity: 0,
-                slot_layout: crate::SlotLayout::Full,
-            });
-            module
-                .ckks_encode_all_slots_host_with_role(&mut pt, &re, &im, EncodingRole::CONSTANT, scratch)
-                .map(|_| pt)
-        };
+        let post_gain = ci_post_gain(input_log_amplify, eval_mod.log_msg_ratio);
         // `v`, a product since the plan refuses to fold it, also carries the factor 2
-        // of the conjugate pair, which the even coefficients of degree `2N` keep once
-        // back at degree `N`.
-        let post = pair(2.0, 1.0, post.consumed_bits())?;
+        // of the conjugate pair (and input-amplification compensation when enabled).
+        let post = encode_ci_post_plaintext::<BE, F>(module, base2k, post.consumed_bits(), post_gain, scratch)?;
         let pre = match pre {
-            CIConversion::Product { log_delta } => CIPre::Product(pair(1.0, -1.0, log_delta)?),
+            CIConversion::Product { log_delta } => {
+                let (mut re, mut im) = (vec![F::zero(); 2 * half], vec![F::zero(); 2 * half]);
+                re[..half].fill(F::one());
+                im[half..].fill(-F::one());
+                let mut pt = module.ckks_plaintext_alloc_from_slots(2 * half, base2k, (log_delta + 2).into());
+                pt.set_meta(GLWEPlaintextMeta {
+                    scale: Scale::Log(log_delta),
+                    slots: SlotsKind::Complex,
+                    log_sparsity: 0,
+                    slot_layout: crate::SlotLayout::Full,
+                });
+                module.ckks_encode_all_slots_host_with_role(&mut pt, &re, &im, EncodingRole::CONSTANT, scratch)?;
+                CIPre::Product(pt)
+            }
             CIConversion::Folded => {
                 // `u` is `1` at the roots `ω_j = ζ_{4N}^{5^j}` of slots `j` and `−i` at
                 // `−ω_j`, slots `j + N/2`: `u_e = (1 − i)/2` and `u_o = (1 + i)/(2ω_j)`
@@ -255,6 +361,7 @@ impl<BE: Backend, F: CKKSEncodingScalar> EvalModCI<BE, F> {
                     scratch,
                 )?)
             }
+            CIConversion::FusedButterfly { log_delta } => CIPre::FusedButterfly { log_delta },
         };
         Ok(Self {
             eval_mod: ckks_eval_mod_compile::<BE, F, ConjugateInvariant>(base2k, eval_mod, module, scratch)?,

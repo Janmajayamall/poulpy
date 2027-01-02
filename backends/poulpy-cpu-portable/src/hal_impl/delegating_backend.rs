@@ -313,6 +313,12 @@ poulpy_core::impl_ggsw_rotate_derived_full!(CKKSOverrideFFT64);
 poulpy_core::impl_glwe_mul_monomial_sum_derived_full!(CKKSOverrideFFT64);
 #[cfg(feature = "enable-ckks")]
 poulpy_core::impl_glwe_mul_xp_minus_one_reference_full!(CKKSOverrideFFT64);
+#[cfg(feature = "enable-ckks")]
+poulpy_core::impl_glwe_direct_linear_reference_full!(CKKSOverrideFFT64);
+#[cfg(feature = "enable-ckks")]
+poulpy_core::impl_glwe_keyswitch_batch_reference_full!(CKKSOverrideFFT64);
+#[cfg(feature = "enable-ckks")]
+poulpy_core::impl_glwe_ci_weighted_conversion_reference_full!(CKKSOverrideFFT64);
 
 #[cfg(feature = "enable-gbfv")]
 impl_fft64_delegating_backend!(GBFVHookProbeFFT64, FFT64Portable);

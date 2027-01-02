@@ -92,12 +92,15 @@ where
 
     // Each factor's BSGS width is taken from the plan's schedule; the library
     // applies no implicit optimum. `giant_step == 1` is the direct schedule.
-    let last = factors_cd.len().saturating_sub(1);
+    let skip_first = usize::from(plan.skip_first_factor);
+    let encodings = plan.factor_encodings();
+    let last = encodings.len().saturating_sub(1);
     let lts = factors_cd
         .iter()
-        .zip(plan.factor_encodings())
+        .zip(encodings.into_iter().skip(skip_first))
         .enumerate()
-        .map(|(i, (cd, (strategy, log_delta)))| {
+        .map(|(idx, (cd, (strategy, log_delta)))| {
+            let i = skip_first + idx;
             let coeffs_meta = match plan.slot_layout() {
                 SlotLayout::Full => plan.coeffs_meta,
                 // The last `Encode` factor is quantized with the shaping of the layout it writes.

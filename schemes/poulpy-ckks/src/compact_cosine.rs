@@ -47,6 +47,26 @@ pub(crate) fn constants() -> [f64; 16] {
     TABLE.map(|c| (c * unit).round() / unit)
 }
 
+/// Integer constants of [`EvalModType::CompactCosScaled`](crate::layouts::EvalModType::CompactCosScaled)
+/// quantized at `2^COEFF_LOG_DELTA` (`2^44`): the 16 base constants (`0..16`), the input offset
+/// `-GAIN / 64` (`16`), and the three negated double-angle constants `-(2π)^(-1/4)`,
+/// `-(2π)^(-1/2)`, `-(2π)^(-1)` (`17..20`).
+pub(crate) fn scaled_constants() -> [i64; 20] {
+    let unit = (1u64 << COEFF_LOG_DELTA) as f64;
+    let quantize = |x: f64| (x * unit).round() as i64;
+    let mut v = [0i64; 20];
+    for i in 0..16 {
+        v[i] = quantize(TABLE[i]);
+    }
+    v[16] = quantize(-GAIN / 64.0);
+    let inv_tau = std::f64::consts::TAU.recip();
+    let sqrt_inv_tau = crate::numerics::CKKSFloat::ckks_sqrt(inv_tau);
+    v[17] = quantize(-crate::numerics::CKKSFloat::ckks_sqrt(sqrt_inv_tau));
+    v[18] = quantize(-sqrt_inv_tau);
+    v[19] = quantize(-inv_tau);
+    v
+}
+
 /// Builds the program on its one input `x`, reading [`constants`] as its one table.
 pub(crate) fn program() -> Result<FactoredPolynomial> {
     use Factor::{Product, Square, WeightedSum};
@@ -204,7 +224,21 @@ mod tests {
     #[test]
     fn a_plan_takes_the_parameters_of_the_fit() {
         let preset = crate::presets::bootstrapping::n16_d35_k685_p19_s2c_ffr_ci_subring().unwrap();
-        let fit = *preset.plan().eval_mod();
+        let scaled_fit = *preset.plan().eval_mod();
+        scaled_fit.validate().unwrap();
+        assert!(
+            EvalModPlan {
+                f_mod_log_delta: 50,
+                ..scaled_fit
+            }
+            .validate()
+            .is_err(),
+            "CompactCosScaled must reject f_mod_log_delta != scales[0]"
+        );
+        let fit = EvalModPlan {
+            eval_mod_type: crate::layouts::EvalModType::CompactCos,
+            ..scaled_fit
+        };
         EvalModPlan {
             f_mod_log_delta: 50,
             ..fit

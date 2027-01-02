@@ -30,7 +30,9 @@ use crate::{
 /// Implementations reproduce the bodies their methods document bit for bit, report for each
 /// `_tmp_bytes` query a bound that covers the body, and refuse as the reference does. The memory,
 /// layout, synchrony and aliasing rules of `poulpy-hal/docs/backend_safety_contract.md` apply.
-pub unsafe trait CKKSBootstrappingImpl: Backend + CKKSDFTImpl + CKKSCopyImpl + CKKSAddImpl + CKKSPow2Impl {
+pub unsafe trait CKKSBootstrappingImpl:
+    Backend + CKKSDFTImpl + CKKSCopyImpl + CKKSAddImpl + CKKSPow2Impl + poulpy_core::oep::GLWEDirectLinearImpl
+{
     /// Default body: `ckks_bootstrap_tmp_bytes_derived`, the carved ciphertexts of [`Self::ckks_bootstrap`] and the
     /// largest query of its selected steps; may report less, never less than the body takes.
     fn ckks_bootstrap_tmp_bytes<C1, C2, F>(
@@ -307,11 +309,15 @@ poulpy_core::reference_family! {
     impl_ckks_bootstrapping_reference_full
     [
         + CKKSDFTImpl + CKKSPow2Impl + CKKSEncapsulatedModUpImpl + CKKSModUpFirstFactorImpl
+        + crate::oep::CKKSEncodingImpl<f64, poulpy_hal::layouts::Standard>
         + crate::oep::CKKSEvalModImpl + crate::oep::CKKSEvalModImpl<ConjugateInvariant>
         + crate::oep::CKKSPow2Impl<ConjugateInvariant> + crate::oep::CKKSSubImpl<ConjugateInvariant>
         + crate::oep::CKKSPolynomialEvaluationImpl + crate::oep::CKKSLinearTransformationImpl
         + crate::oep::CKKSNegImpl + crate::oep::CKKSRoundImpl
         + poulpy_core::oep::GLWECIConversionImpl + poulpy_core::oep::GLWECopyImpl
+        + poulpy_core::oep::GLWEDirectLinearImpl + poulpy_core::oep::GLWEKeyswitchBatchImpl
+        + poulpy_core::oep::GLWECIWeightedConversionImpl
+        + poulpy_core::oep::GLWENormalizeImpl + poulpy_core::oep::GLWENormalizeImpl<ConjugateInvariant>
         + poulpy_core::oep::GLWEKeyswitchImpl + poulpy_core::oep::GLWERotateImpl + poulpy_core::oep::GLWEShiftImpl
     ]
     ($be:ty $(, [$($bounds:tt)*])?) => {

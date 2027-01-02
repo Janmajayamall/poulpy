@@ -234,10 +234,7 @@ impl<D: HostDataRef, W: ZnxWord, Rg: Ring> fmt::Display for GLWESwitchingKey<D, 
     }
 }
 
-#[expect(
-    dead_code,
-    reason = "host-owned constructors are kept for serialization and host-only staging"
-)]
+#[allow(dead_code)]
 impl<W: ZnxWord, Rg: Ring> GLWESwitchingKey<AlignedBuf, W, Rg> {
     /// Allocates a new [`GLWESwitchingKey`] with the given parameters.
     pub(crate) fn alloc_from_infos<A>(infos: &A) -> Self

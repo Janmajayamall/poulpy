@@ -198,13 +198,16 @@ impl TaskExecutor for RayonTaskExecutor {
         if count == 0 {
             return;
         }
-        let min_len = count.div_ceil(::rayon::current_num_threads().max(1));
+        if count == 1 {
+            task(0);
+            return;
+        }
         let depth = TASK_DEPTH.get() + 1;
         if depth == 1 {
             idle::region_opened();
         }
         let budget = task_budget().div_ceil(count.min(::rayon::current_num_threads().max(1)));
-        (0..count).into_par_iter().with_min_len(min_len).for_each(|index| {
+        (0..count).into_par_iter().for_each(|index| {
             let _guard = TaskGuard::enter(depth, budget);
             task(index);
         });

@@ -587,6 +587,13 @@ where
             <Self as HalVecZnxDftImpl<Rg>>::vec_znx_idft_normalize_carry_tmp_bytes,
             scratch,
         );
+        if witness.is_none()
+            && super::ntt4x30::vec_znx_dft::try_idft_normalize_fast::<Rg, Self, SerialTaskExecutor>(
+                module, res, res_base2k, res_k, res_offset, res_col, a, a_col, a_base2k, addend,
+            )
+        {
+            return;
+        }
         let n = a.n();
         let arena = scratch.borrow();
         let (tmp, _) = take_host_typed::<Self, u64>(arena, 4 * n);

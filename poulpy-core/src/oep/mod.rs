@@ -164,13 +164,16 @@ macro_rules! reference_family {
 
 mod automorphism;
 mod ci_conversion;
+mod ci_weighted;
 mod conversion;
 mod decompression;
 mod decryption;
 pub(crate) mod derived;
+mod direct_linear;
 mod encryption;
 mod external_product;
 mod factored_evaluation;
+mod keyswitch_batch;
 mod keyswitching;
 mod linear_transformation;
 mod operations;
@@ -179,6 +182,7 @@ mod secret;
 
 pub use automorphism::*;
 pub use ci_conversion::*;
+pub use ci_weighted::*;
 pub use conversion::*;
 pub use decompression::*;
 pub use decryption::*;
@@ -192,9 +196,11 @@ pub use derived::keyswitching::{
 };
 #[doc(hidden)]
 pub use derived::operations::{glwe_mul_monomial_sum_derived, glwe_mul_monomial_sum_tmp_bytes_derived};
+pub use direct_linear::*;
 pub use encryption::*;
 pub use external_product::*;
 pub use factored_evaluation::*;
+pub use keyswitch_batch::*;
 pub use keyswitching::*;
 pub use linear_transformation::*;
 pub use operations::*;
@@ -239,7 +245,8 @@ macro_rules! impl_core_reference_full {
 
 pub use crate::{
     impl_core_reference_full, impl_gglwe_product_digits_strided_reference, impl_gglwe_product_digits_strided_reference_full,
-    impl_operations_reference_full,
+    impl_glwe_ci_weighted_conversion_reference_full, impl_glwe_direct_linear_reference_full,
+    impl_glwe_keyswitch_batch_reference_full, impl_operations_reference_full,
     reference::operations::{
         impl_gglwe_copy_reference_full, impl_ggsw_copy_reference_full, impl_glwe_add_reference_full,
         impl_glwe_copy_reference_full, impl_glwe_mul_plain_reference_full, impl_glwe_mul_prepared_plain_sum_reference_full,

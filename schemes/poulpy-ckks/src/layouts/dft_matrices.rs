@@ -382,9 +382,13 @@ pub fn ckks_dft_matrices_gen<F: DftScalar>(literal: &DFTPlan, log_n: usize) -> V
     // the convention on [`DFTPlan`]). No implicit reordering by `kind`: a Decode
     // that inverts an Encode is the same schedule reversed, which is the
     // caller's responsibility.
-    let mut plain_vector: Vec<ComplexDiagonals<F>> = Vec::with_capacity(max_depth);
+    let mut plain_vector: Vec<ComplexDiagonals<F>> = Vec::with_capacity(max_depth - usize::from(literal.skip_first_factor));
     let mut fft_level = log_slots;
     for (i, m) in literal.schedule.steps.iter().map(|s| s.depth).enumerate() {
+        if literal.skip_first_factor && i == 0 {
+            fft_level -= m;
+            continue;
+        }
         let repack_first = sparse && imag_repack && kind == DFTType::Decode && i == 0;
         // Sparse-repack merges wrap rotation indices mod `2·slots`; otherwise mod `slots`.
         let merge_n = if repack_first { slots << 1 } else { slots };
@@ -397,9 +401,14 @@ pub fn ckks_dft_matrices_gen<F: DftScalar>(literal: &DFTPlan, log_n: usize) -> V
         } else {
             identity_diag(dslots)
         };
+        let eff_m = if literal.drop_last_layer && i + 1 == max_depth {
+            m.saturating_sub(1)
+        } else {
+            m
+        };
         let factor = merge_factor_layers(
             start,
-            m,
+            eff_m,
             fft_level,
             kind,
             log_slots,
@@ -644,13 +653,35 @@ fn apply_scaling<F: DftScalar>(factors: &mut [ComplexDiagonals<F>], literal: &DF
     let slots = 1usize << literal.log_slots();
     let depth = literal.num_factors();
 
+    if literal.kind == DFTType::Encode && literal.dyadic_first_factor_scaling && !literal.split_raise {
+        let s = F::from(literal.scaling.unwrap_or(1.0)).unwrap();
+        let half_split = match literal.format {
+            DFTOutputFormat::Standard => F::one(),
+            DFTOutputFormat::SplitRealAndImag | DFTOutputFormat::RepackImagAsReal => F::from(2.0).unwrap(),
+        };
+        let start_idx = usize::from(literal.skip_first_factor);
+        for (idx, (factor, step)) in factors.iter_mut().zip(&literal.schedule.steps[start_idx..]).enumerate() {
+            let i = start_idx + idx;
+            let eff_m = if literal.drop_last_layer && i + 1 == depth {
+                step.depth.saturating_sub(1)
+            } else {
+                step.depth
+            };
+            let denom = F::from((1usize << eff_m) as f64).unwrap();
+            let scale = if i == 0 { s / (half_split * denom) } else { F::one() / denom };
+            factor.scale(&scale);
+        }
+        return;
+    }
+
     let mut scaling = F::from(literal.scaling.unwrap_or(1.0)).unwrap();
     if literal.kind == DFTType::Encode {
-        // Real/imag extraction carries an extra 1/2 factor. The denominator is
-        // a power of two, so the division is exact in `F`.
+        // Real/imag extraction carries an extra 1/2 factor. When `drop_last_layer` is set, the
+        // fused final butterfly carries the remaining 1/2 layer normalization.
+        let norm_slots = if literal.drop_last_layer { slots >> 1 } else { slots };
         let denom = match literal.format {
-            DFTOutputFormat::Standard => slots as f64,
-            DFTOutputFormat::SplitRealAndImag | DFTOutputFormat::RepackImagAsReal => 2.0 * slots as f64,
+            DFTOutputFormat::Standard => norm_slots as f64,
+            DFTOutputFormat::SplitRealAndImag | DFTOutputFormat::RepackImagAsReal => 2.0 * norm_slots as f64,
         };
         scaling = scaling / F::from(denom).unwrap();
     }
@@ -799,7 +830,12 @@ mod tests {
     #[test]
     fn split_raise_preserves_the_first_matrix_and_every_paid_factor() {
         use crate::presets::bootstrapping::n16_d35_k685_p19_s2c_ffr_ci_subring;
-        let preset = n16_d35_k685_p19_s2c_ffr_ci_subring().unwrap();
+        let preset = n16_d35_k685_p19_s2c_ffr_ci_subring()
+            .unwrap()
+            .with_first_factor_on_raise(&[(5, 1), (3, 256), (3, 32), (4, 4)])
+            .unwrap()
+            .with_split_first_factor(true)
+            .unwrap();
         let logical = preset.plan().coeffs_to_slots();
         let physical = preset.plan().c2s_for_compilation();
         assert_eq!(logical.schedule().depths(), [5, 3, 3, 4]);

@@ -162,6 +162,9 @@ pub struct BootstrappingPlan {
     log_gap: usize,
     log_group_size: usize,
     split_first_factor: bool,
+    grouped_public_fft_raise: bool,
+    s2c_direct: bool,
+    input_log_amplify: usize,
     pub(super) functional_message_modulus: Option<usize>,
     /// Whether the LUT a functional plan was configured with runs EvalMod, which sets its tensor key.
     functional_eval_mod: bool,
@@ -200,6 +203,7 @@ impl BootstrappingPlan {
             coeffs_to_slots: &self.coeffs_to_slots,
             coeffs_to_slots_bypass: self.coeffs_to_slots_bypass(),
             slots_to_coeffs: &self.slots_to_coeffs,
+            s2c_direct: self.s2c_direct,
             eval_mod: &self.eval_mod,
         }
     }
@@ -323,7 +327,10 @@ impl BootstrappingPlan {
                 )));
             }
             // The bypass subtracts `K·x`, which the gain of the compact cosine's transform would offset.
-            if eval_mod.eval_mod_type == EvalModType::CompactCos {
+            if matches!(
+                eval_mod.eval_mod_type,
+                EvalModType::CompactCos | EvalModType::CompactCosScaled(_)
+            ) {
                 return Err(invalid("EvalRound+ takes no CompactCos EvalMod".to_string()));
             }
         }
@@ -333,6 +340,9 @@ impl BootstrappingPlan {
             log_gap: 0,
             log_group_size: 0,
             split_first_factor: false,
+            grouped_public_fft_raise: false,
+            s2c_direct: false,
+            input_log_amplify: 0,
             functional_message_modulus: None,
             functional_eval_mod: true,
             eval_mod_ring: EvalModRing::Standard,
@@ -643,7 +653,100 @@ impl BootstrappingPlan {
             self.log_group_size = log_secret_gap;
         }
         self.check_split_first_factor()?;
+        self.check_grouped_public_fft_raise()?;
         Ok(self)
+    }
+
+    /// Evaluates the first CoeffsToSlots factor on the raise through the public FFT grouped
+    /// projection ([`crate::layouts::GroupedPublicFftPlan`]) and single-digit batched key switching.
+    ///
+    /// Also switches `coeffs_to_slots` to dyadic per-factor normalization (`s / (2 * 2^d_0)` on
+    /// factor 0 and `1 / 2^{eff_d_i}` on subsequent factors) matching the public FFT projection.
+    pub fn with_grouped_public_fft_raise(mut self, enabled: bool) -> Result<Self> {
+        self.grouped_public_fft_raise = enabled;
+        self.coeffs_to_slots.dyadic_first_factor_scaling = enabled;
+        self.check_grouped_public_fft_raise()?;
+        Ok(self)
+    }
+
+    fn check_grouped_public_fft_raise(&self) -> Result<()> {
+        if !self.grouped_public_fft_raise {
+            return Ok(());
+        }
+        let dft = self.coeffs_to_slots();
+        let first_depth = dft.schedule().steps[0].depth;
+        if self.pipeline != BootstrappingPipeline::S2CFirst
+            || self.log_n.is_some()
+            || !dft.first_factor_on_raise()
+            || dft.bit_reversed()
+            || self.split_first_factor
+            || self.sparse_secret_hamming_weight().is_none()
+            || self.log_gap != 0
+            || self.log_group_size == 0
+            || self.log_group_size > first_depth
+        {
+            return Err(invalid_plan(
+                "grouped public-FFT raise requires an unsplit full-slot S2C-first plan with sparse encapsulation, \
+                 first_factor_on_raise, non-bit-reversed CoeffsToSlots, and 1 <= log_secret_gap <= first_factor_depth",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether the first CoeffsToSlots factor on the raise uses the public FFT grouped projection.
+    pub fn grouped_public_fft_raise(&self) -> bool {
+        self.grouped_public_fft_raise
+    }
+
+    /// Replaces BSGS rotation keys for `SlotsToCoeffs` with direct weighted-key linear stages
+    /// ([`poulpy_core::layouts::GLWEDirectLinearStage`]), one encrypted row per diagonal.
+    pub fn with_direct_s2c(mut self, direct: bool) -> Result<Self> {
+        if direct {
+            let s2c = self.slots_to_coeffs();
+            if self.pipeline != BootstrappingPipeline::S2CFirst
+                || self.log_n.is_some()
+                || s2c.power_of_two_keys()
+                || s2c.coeffs_meta().log_delta() + s2c.coeffs_meta().log_budget() > 63
+            {
+                return Err(invalid_plan(
+                    "direct SlotsToCoeffs requires a full-slot S2C-first plan without power-of-two keys \
+                     and with diagonal precision <= 63 bits",
+                ));
+            }
+        }
+        self.s2c_direct = direct;
+        Ok(self)
+    }
+
+    /// Whether `SlotsToCoeffs` uses direct weighted-key linear stages instead of BSGS rotation keys.
+    pub fn s2c_direct(&self) -> bool {
+        self.s2c_direct
+    }
+
+    /// Amplifies the input ciphertext by `2^bits` before `SlotsToCoeffs` (shrinking the effective
+    /// message-to-modulus ratio by `2^bits` for higher SNR through S2C/ModUp/C2S/EvalMod) and
+    /// compensates by `RESPONSE / 2^bits` in the post-EvalMod conjugate-invariant return plaintext `v`.
+    pub fn with_input_log_amplify(mut self, bits: usize) -> Result<Self> {
+        if bits > 0
+            && (self.pipeline != BootstrappingPipeline::S2CFirst
+                || self.log_n.is_some()
+                || self.eval_mod_ring == EvalModRing::Standard
+                || self.techniques.eval_round_plus.is_some()
+                || self.functional_message_modulus.is_some()
+                || bits >= self.eval_mod.log_msg_ratio)
+        {
+            return Err(invalid_plan(
+                "input_log_amplify > 0 requires a full-slot S2C-first conjugate-invariant plan \
+                 without EvalRound+ or LUTs, with bits < log_msg_ratio",
+            ));
+        }
+        self.input_log_amplify = bits;
+        Ok(self)
+    }
+
+    /// Pre-S2C power-of-two input amplification exponent (`0` by default).
+    pub fn input_log_amplify(&self) -> usize {
+        self.input_log_amplify
     }
 
     /// The actual logarithmic gap of the ephemeral secret, including a plaintext gap if present.
@@ -713,6 +816,7 @@ impl BootstrappingPlan {
             c2s_guard_bits: self.c2s_guard_bits - self.working_bits,
             sparse_secret_hamming_weight: self.sparse_secret_hamming_weight(),
             first_factor_on_raise: self.coeffs_to_slots.first_factor_on_raise(),
+            grouped_public_fft: self.grouped_public_fft_raise,
             log_gap: self.log_gap + self.coeffs_to_slots.projected_trace_levels,
             log_group_size: self.log_group_size,
         }
@@ -720,10 +824,16 @@ impl BootstrappingPlan {
 
     /// Selects the ring EvalMod runs on. The conjugate-invariant ring takes an
     /// S2C-first plan with a real EvalMod, without a LUT, on the full layout; `u` folds
-    /// into a CoeffsToSlots factor the matrix evaluates, `v` does not fold.
+    /// into a CoeffsToSlots factor the matrix evaluates or fuses its final 1-layer butterfly into
+    /// three weighted trace keys, and `v` does not fold or fuse.
     pub fn with_eval_mod_ring(mut self, ring: EvalModRing) -> Result<Self> {
         if self.log_gap > 0 && ring != EvalModRing::Standard {
             return Err(invalid_plan("a gap takes EvalMod on the standard ring"));
+        }
+        if ring == EvalModRing::Standard && self.input_log_amplify > 0 {
+            return Err(invalid_plan(
+                "input_log_amplify > 0 requires EvalMod on the conjugate-invariant ring",
+            ));
         }
         ensure!(
             ring == EvalModRing::Standard
@@ -733,13 +843,30 @@ impl BootstrappingPlan {
             "EvalMod on the conjugate-invariant ring takes an S2C-first plan with a real EvalMod, without a LUT"
         );
         if let EvalModRing::ConjugateInvariant { pre, post } = ring {
-            ensure!(post != CIConversion::Folded, "the product by v after EvalMod does not fold");
+            ensure!(
+                !matches!(post, CIConversion::Folded | CIConversion::FusedButterfly { .. }),
+                "the product by v after EvalMod does not fold or fuse a butterfly"
+            );
             ensure!(
                 pre != CIConversion::Folded || self.coeffs_to_slots.num_evaluated_factors() > 0,
                 "folding u takes a CoeffsToSlots factor the matrix evaluates"
             );
+            if matches!(pre, CIConversion::FusedButterfly { .. }) {
+                let last_depth = self.coeffs_to_slots.schedule().steps.last().map_or(0, |s| s.depth);
+                ensure!(
+                    self.coeffs_to_slots.num_evaluated_factors() > 0 && last_depth >= 2 && !self.coeffs_to_slots.bit_reversed(),
+                    "FusedButterfly requires a non-bit-reversed CoeffsToSlots with an evaluated last factor of depth >= 2"
+                );
+            }
         }
         self.eval_mod_ring = ring;
+        self.coeffs_to_slots.drop_last_layer = matches!(
+            ring,
+            EvalModRing::ConjugateInvariant {
+                pre: CIConversion::FusedButterfly { .. },
+                ..
+            }
+        );
         self.check_layout()?;
         Ok(self)
     }
@@ -793,6 +920,7 @@ impl BootstrappingPlan {
     pub fn with_split_first_factor(mut self, split: bool) -> Result<Self> {
         self.split_first_factor = split;
         self.check_split_first_factor()?;
+        self.check_grouped_public_fft_raise()?;
         Ok(self)
     }
 
@@ -811,6 +939,7 @@ impl BootstrappingPlan {
     }
 
     /// The physical matrices for compilation. Both passes of a split first factor stay on the raise.
+    /// When [`Self::grouped_public_fft_raise`] is enabled, factor 0 is skipped during compilation.
     pub(crate) fn c2s_for_compilation(&self) -> DFTPlan {
         let mut dft = self.coeffs_to_slots.clone();
         if self.splits_first_factor() {
@@ -819,6 +948,9 @@ impl BootstrappingPlan {
             dft.schedule.steps[0].depth -= prefix.depth;
             dft.schedule.steps.insert(0, prefix);
             dft.split_raise = true;
+        }
+        if self.grouped_public_fft_raise {
+            dft.skip_first_factor = true;
         }
         dft
     }
@@ -954,7 +1086,9 @@ impl BootstrappingPlan {
         if let Some(bypass) = self.coeffs_to_slots_bypass() {
             set.extend(bypass.galois_elements(log_n, cyclotomic_order));
         }
-        set.extend(self.slots_to_coeffs.galois_elements(log_n, cyclotomic_order));
+        if !self.s2c_direct {
+            set.extend(self.slots_to_coeffs.galois_elements(log_n, cyclotomic_order));
+        }
         // The folded factors are the last CoeffsToSlots factor times diagonals of the full
         // slots, as `compile` builds them.
         if let EvalModRing::ConjugateInvariant {

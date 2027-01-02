@@ -1221,7 +1221,209 @@ crate::reference_family! {
             }
         }
     };
+    ($be:ty, $ring:ty, square: $prepare:expr, $columns:expr, one_pass: $mul:expr, $mul_assign:expr, $sq:expr, $sq_assign:expr) => {
+        unsafe impl $crate::oep::GLWETensoringImpl<$ring> for $be {
+            $crate::oep::impl_glwe_tensoring_reference_full!(@non_one_pass $be, $ring);
+
+            fn glwe_mul_relinearize_tmp_bytes<R, B>(
+                module: &::poulpy_hal::layouts::Module<$be>,
+                res: &R,
+                a_size: usize,
+                b_size: usize,
+                tensor_k: $crate::layouts::TorusPrecision,
+                tsk: &B,
+            ) -> usize
+            where
+                R: $crate::layouts::GLWEInfos,
+                B: $crate::layouts::GGLWEInfos,
+            {
+                <::poulpy_hal::layouts::Module<$be> as $crate::reference::operations::GLWETensoringReference<$be, $ring>>::glwe_mul_relinearize_tmp_bytes_reference(
+                    module, res, a_size, b_size, tensor_k, tsk,
+                )
+            }
+
+            #[allow(clippy::too_many_arguments)]
+            fn glwe_mul_relinearize<R, A, B, H>(
+                module: &::poulpy_hal::layouts::Module<$be>,
+                cnv_offset: usize,
+                res: &mut R,
+                res_k: $crate::layouts::TorusPrecision,
+                a: &A,
+                b: &B,
+                tsk: &H,
+                scratch: &mut ::poulpy_hal::layouts::ScratchArena<'_, $be>,
+            ) where
+                R: $crate::layouts::GLWEToBackendMut<$be, $ring> + $crate::layouts::GLWEInfos,
+                A: $crate::layouts::GLWEToBackendRef<$be, $ring> + $crate::layouts::GLWEInfos,
+                B: $crate::layouts::GLWEToBackendRef<$be, $ring> + $crate::layouts::GLWEInfos,
+                H: $crate::layouts::GetTensorKey<$be, $ring>,
+            {
+                ($mul)(module, cnv_offset, res, res_k, a, b, tsk, scratch)
+            }
+
+            fn glwe_mul_relinearize_assign<R, A, H>(
+                module: &::poulpy_hal::layouts::Module<$be>,
+                cnv_offset: usize,
+                res: &mut R,
+                res_k: $crate::layouts::TorusPrecision,
+                a: &A,
+                tsk: &H,
+                scratch: &mut ::poulpy_hal::layouts::ScratchArena<'_, $be>,
+            ) where
+                R: $crate::layouts::GLWEToBackendMut<$be, $ring> + $crate::layouts::GLWEInfos,
+                A: $crate::layouts::GLWEToBackendRef<$be, $ring> + $crate::layouts::GLWEInfos,
+                H: $crate::layouts::GetTensorKey<$be, $ring>,
+            {
+                ($mul_assign)(module, cnv_offset, res, res_k, a, tsk, scratch)
+            }
+
+            fn glwe_square_relinearize<R, A, H>(
+                module: &::poulpy_hal::layouts::Module<$be>,
+                cnv_offset: usize,
+                res: &mut R,
+                res_k: $crate::layouts::TorusPrecision,
+                a: &A,
+                tsk: &H,
+                scratch: &mut ::poulpy_hal::layouts::ScratchArena<'_, $be>,
+            ) where
+                R: $crate::layouts::GLWEToBackendMut<$be, $ring> + $crate::layouts::GLWEInfos,
+                A: $crate::layouts::GLWEToBackendRef<$be, $ring> + $crate::layouts::GLWEInfos,
+                H: $crate::layouts::GetTensorKey<$be, $ring>,
+            {
+                ($sq)(module, cnv_offset, res, res_k, a, tsk, scratch)
+            }
+
+            fn glwe_square_relinearize_assign<R, H>(
+                module: &::poulpy_hal::layouts::Module<$be>,
+                cnv_offset: usize,
+                res: &mut R,
+                res_k: $crate::layouts::TorusPrecision,
+                tsk: &H,
+                scratch: &mut ::poulpy_hal::layouts::ScratchArena<'_, $be>,
+            ) where
+                R: $crate::layouts::GLWEToBackendMut<$be, $ring> + $crate::layouts::GLWEInfos,
+                H: $crate::layouts::GetTensorKey<$be, $ring>,
+            {
+                ($sq_assign)(module, cnv_offset, res, res_k, tsk, scratch)
+            }
+
+            fn glwe_square_operand_prepare(
+                module: &::poulpy_hal::layouts::Module<$be>,
+                left: &mut ::poulpy_hal::layouts::CnvPVecLBackendMut<'_, $be, $ring>,
+                right: &mut ::poulpy_hal::layouts::CnvPVecRBackendMut<'_, $be, $ring>,
+                a: &::poulpy_hal::layouts::VecZnxBackendRef<'_, $be, $ring>,
+                scratch: &mut ::poulpy_hal::layouts::ScratchArena<'_, $be>,
+            ) {
+                ($prepare)(module, left, right, a, scratch)
+            }
+
+            fn glwe_square_columns(
+                module: &::poulpy_hal::layouts::Module<$be>,
+                cnv_offset_hi: usize,
+                diag: &mut ::poulpy_hal::layouts::VecZnxDftBackendMut<'_, $be, $ring>,
+                cross: &mut ::poulpy_hal::layouts::VecZnxDftBackendMut<'_, $be, $ring>,
+                left: &::poulpy_hal::layouts::CnvPVecLBackendRef<'_, $be, $ring>,
+                right: &::poulpy_hal::layouts::CnvPVecRBackendRef<'_, $be, $ring>,
+                scratch: &mut ::poulpy_hal::layouts::ScratchArena<'_, $be>,
+            ) {
+                ($columns)(module, cnv_offset_hi, diag, cross, left, right, scratch)
+            }
+        }
+    };
     (@common $be:ty, $ring:ty) => {
+            $crate::oep::impl_glwe_tensoring_reference_full!(@non_one_pass $be, $ring);
+
+            fn glwe_mul_relinearize_tmp_bytes<R, B>(
+                module: &::poulpy_hal::layouts::Module<$be>,
+                res: &R,
+                a_size: usize,
+                b_size: usize,
+                tensor_k: $crate::layouts::TorusPrecision,
+                tsk: &B,
+            ) -> usize
+            where
+                R: $crate::layouts::GLWEInfos,
+                B: $crate::layouts::GGLWEInfos,
+            {
+                <::poulpy_hal::layouts::Module<$be> as $crate::reference::operations::GLWETensoringReference<$be, $ring>>::glwe_mul_relinearize_tmp_bytes_reference(
+                    module, res, a_size, b_size, tensor_k, tsk,
+                )
+            }
+
+            #[allow(clippy::too_many_arguments)]
+            fn glwe_mul_relinearize<R, A, B, H>(
+                module: &::poulpy_hal::layouts::Module<$be>,
+                cnv_offset: usize,
+                res: &mut R,
+                res_k: $crate::layouts::TorusPrecision,
+                a: &A,
+                b: &B,
+                tsk: &H,
+                scratch: &mut ::poulpy_hal::layouts::ScratchArena<'_, $be>,
+            ) where
+                R: $crate::layouts::GLWEToBackendMut<$be, $ring> + $crate::layouts::GLWEInfos,
+                A: $crate::layouts::GLWEToBackendRef<$be, $ring> + $crate::layouts::GLWEInfos,
+                B: $crate::layouts::GLWEToBackendRef<$be, $ring> + $crate::layouts::GLWEInfos,
+                H: $crate::layouts::GetTensorKey<$be, $ring>,
+            {
+                <::poulpy_hal::layouts::Module<$be> as $crate::reference::operations::GLWETensoringReference<$be, $ring>>::glwe_mul_relinearize_reference(
+                    module, cnv_offset, res, res_k, a, b, tsk, scratch,
+                )
+            }
+
+            fn glwe_mul_relinearize_assign<R, A, H>(
+                module: &::poulpy_hal::layouts::Module<$be>,
+                cnv_offset: usize,
+                res: &mut R,
+                res_k: $crate::layouts::TorusPrecision,
+                a: &A,
+                tsk: &H,
+                scratch: &mut ::poulpy_hal::layouts::ScratchArena<'_, $be>,
+            ) where
+                R: $crate::layouts::GLWEToBackendMut<$be, $ring> + $crate::layouts::GLWEInfos,
+                A: $crate::layouts::GLWEToBackendRef<$be, $ring> + $crate::layouts::GLWEInfos,
+                H: $crate::layouts::GetTensorKey<$be, $ring>,
+            {
+                <::poulpy_hal::layouts::Module<$be> as $crate::reference::operations::GLWETensoringReference<$be, $ring>>::glwe_mul_relinearize_assign_reference(
+                    module, cnv_offset, res, res_k, a, tsk, scratch,
+                )
+            }
+
+            fn glwe_square_relinearize<R, A, H>(
+                module: &::poulpy_hal::layouts::Module<$be>,
+                cnv_offset: usize,
+                res: &mut R,
+                res_k: $crate::layouts::TorusPrecision,
+                a: &A,
+                tsk: &H,
+                scratch: &mut ::poulpy_hal::layouts::ScratchArena<'_, $be>,
+            ) where
+                R: $crate::layouts::GLWEToBackendMut<$be, $ring> + $crate::layouts::GLWEInfos,
+                A: $crate::layouts::GLWEToBackendRef<$be, $ring> + $crate::layouts::GLWEInfos,
+                H: $crate::layouts::GetTensorKey<$be, $ring>,
+            {
+                <::poulpy_hal::layouts::Module<$be> as $crate::reference::operations::GLWETensoringReference<$be, $ring>>::glwe_square_relinearize_reference(
+                    module, cnv_offset, res, res_k, a, tsk, scratch,
+                )
+            }
+
+            fn glwe_square_relinearize_assign<R, H>(
+                module: &::poulpy_hal::layouts::Module<$be>,
+                cnv_offset: usize,
+                res: &mut R,
+                res_k: $crate::layouts::TorusPrecision,
+                tsk: &H,
+                scratch: &mut ::poulpy_hal::layouts::ScratchArena<'_, $be>,
+            ) where
+                R: $crate::layouts::GLWEToBackendMut<$be, $ring> + $crate::layouts::GLWEInfos,
+                H: $crate::layouts::GetTensorKey<$be, $ring>,
+            {
+                <::poulpy_hal::layouts::Module<$be> as $crate::reference::operations::GLWETensoringReference<$be, $ring>>::glwe_square_relinearize_assign_reference(
+                    module, cnv_offset, res, res_k, tsk, scratch,
+                )
+            }
+    };
+    (@non_one_pass $be:ty, $ring:ty) => {
             fn glwe_tensor_apply_prepared_right_tmp_bytes<R, A>(
                 module: &::poulpy_hal::layouts::Module<$be>, res: &R, a: &A, a_size: usize, b_size: usize,
             ) -> usize
@@ -1338,96 +1540,6 @@ crate::reference_family! {
             {
                 <::poulpy_hal::layouts::Module<$be> as $crate::reference::operations::GLWETensoringReference<$be, $ring>>::glwe_tensor_relinearize_tmp_bytes_reference(
                     module, res, a, tsk,
-                )
-            }
-
-            fn glwe_mul_relinearize_tmp_bytes<R, B>(
-                module: &::poulpy_hal::layouts::Module<$be>,
-                res: &R,
-                a_size: usize,
-                b_size: usize,
-                tensor_k: $crate::layouts::TorusPrecision,
-                tsk: &B,
-            ) -> usize
-            where
-                R: $crate::layouts::GLWEInfos,
-                B: $crate::layouts::GGLWEInfos,
-            {
-                <::poulpy_hal::layouts::Module<$be> as $crate::reference::operations::GLWETensoringReference<$be, $ring>>::glwe_mul_relinearize_tmp_bytes_reference(
-                    module, res, a_size, b_size, tensor_k, tsk,
-                )
-            }
-
-            #[allow(clippy::too_many_arguments)]
-            fn glwe_mul_relinearize<R, A, B, H>(
-                module: &::poulpy_hal::layouts::Module<$be>,
-                cnv_offset: usize,
-                res: &mut R,
-                res_k: $crate::layouts::TorusPrecision,
-                a: &A,
-                b: &B,
-                tsk: &H,
-                scratch: &mut ::poulpy_hal::layouts::ScratchArena<'_, $be>,
-            ) where
-                R: $crate::layouts::GLWEToBackendMut<$be, $ring> + $crate::layouts::GLWEInfos,
-                A: $crate::layouts::GLWEToBackendRef<$be, $ring> + $crate::layouts::GLWEInfos,
-                B: $crate::layouts::GLWEToBackendRef<$be, $ring> + $crate::layouts::GLWEInfos,
-                H: $crate::layouts::GetTensorKey<$be, $ring>,
-            {
-                <::poulpy_hal::layouts::Module<$be> as $crate::reference::operations::GLWETensoringReference<$be, $ring>>::glwe_mul_relinearize_reference(
-                    module, cnv_offset, res, res_k, a, b, tsk, scratch,
-                )
-            }
-
-            fn glwe_mul_relinearize_assign<R, A, H>(
-                module: &::poulpy_hal::layouts::Module<$be>,
-                cnv_offset: usize,
-                res: &mut R,
-                res_k: $crate::layouts::TorusPrecision,
-                a: &A,
-                tsk: &H,
-                scratch: &mut ::poulpy_hal::layouts::ScratchArena<'_, $be>,
-            ) where
-                R: $crate::layouts::GLWEToBackendMut<$be, $ring> + $crate::layouts::GLWEInfos,
-                A: $crate::layouts::GLWEToBackendRef<$be, $ring> + $crate::layouts::GLWEInfos,
-                H: $crate::layouts::GetTensorKey<$be, $ring>,
-            {
-                <::poulpy_hal::layouts::Module<$be> as $crate::reference::operations::GLWETensoringReference<$be, $ring>>::glwe_mul_relinearize_assign_reference(
-                    module, cnv_offset, res, res_k, a, tsk, scratch,
-                )
-            }
-
-            fn glwe_square_relinearize<R, A, H>(
-                module: &::poulpy_hal::layouts::Module<$be>,
-                cnv_offset: usize,
-                res: &mut R,
-                res_k: $crate::layouts::TorusPrecision,
-                a: &A,
-                tsk: &H,
-                scratch: &mut ::poulpy_hal::layouts::ScratchArena<'_, $be>,
-            ) where
-                R: $crate::layouts::GLWEToBackendMut<$be, $ring> + $crate::layouts::GLWEInfos,
-                A: $crate::layouts::GLWEToBackendRef<$be, $ring> + $crate::layouts::GLWEInfos,
-                H: $crate::layouts::GetTensorKey<$be, $ring>,
-            {
-                <::poulpy_hal::layouts::Module<$be> as $crate::reference::operations::GLWETensoringReference<$be, $ring>>::glwe_square_relinearize_reference(
-                    module, cnv_offset, res, res_k, a, tsk, scratch,
-                )
-            }
-
-            fn glwe_square_relinearize_assign<R, H>(
-                module: &::poulpy_hal::layouts::Module<$be>,
-                cnv_offset: usize,
-                res: &mut R,
-                res_k: $crate::layouts::TorusPrecision,
-                tsk: &H,
-                scratch: &mut ::poulpy_hal::layouts::ScratchArena<'_, $be>,
-            ) where
-                R: $crate::layouts::GLWEToBackendMut<$be, $ring> + $crate::layouts::GLWEInfos,
-                H: $crate::layouts::GetTensorKey<$be, $ring>,
-            {
-                <::poulpy_hal::layouts::Module<$be> as $crate::reference::operations::GLWETensoringReference<$be, $ring>>::glwe_square_relinearize_assign_reference(
-                    module, cnv_offset, res, res_k, tsk, scratch,
                 )
             }
 

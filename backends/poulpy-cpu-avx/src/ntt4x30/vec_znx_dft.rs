@@ -262,6 +262,101 @@ pub(crate) fn vec_znx_idft_apply<R: Ring>(
     }
 }
 
+/// Fused `vec_znx_idft_normalize` fast path using in-place inverse packed NTT and L1-tiled AVX2 CRT+carry+rounding.
+///
+/// Returns `true` if handled, or `false` when the caller should fall back to the general path
+/// (cross-radix, small/large `base2k`, `res_k == 0`, empty operands, or extreme negative offsets).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_idft_normalize_fast<R: Ring, BE, E: TaskExecutor>(
+    base: &Module<NTT4x30Avx>,
+    res: &mut poulpy_hal::layouts::VecZnxBackendMut<'_, BE, R>,
+    res_base2k: usize,
+    res_k: usize,
+    res_offset: i64,
+    res_col: usize,
+    a: &mut VecZnxDftBackendMut<'_, BE, R>,
+    a_col: usize,
+    a_base2k: usize,
+    addend: Option<(&VecZnxBackendRef<'_, BE, R>, usize)>,
+) -> bool
+where
+    BE: poulpy_hal::layouts::Backend<DftWord = poulpy_hal::layouts::CrtWord<Primes30, u32>, ZnxWord = i64>,
+    for<'x> BE::BufRef<'x>: poulpy_hal::layouts::HostDataRef,
+    for<'x> BE::BufMut<'x>: poulpy_hal::layouts::HostDataMut,
+{
+    if res_base2k != a_base2k || !(32..=58).contains(&res_base2k) || res_k == 0 || a.size() == 0 || res.size() == 0 {
+        return false;
+    }
+    let n = a.n();
+    let table = super::packed_table::<R>(base);
+    if !n.is_power_of_two() || !(packed::MIN_DEGREE..=packed::MAX_DEGREE).contains(&n) {
+        return false;
+    }
+    let b = res_base2k;
+    let active = res_k.div_ceil(b);
+    let limb_offset = res_offset.div_euclid(b as i64);
+    let Some(boundary) = (active as i64 - 1).checked_add(limb_offset) else {
+        return false;
+    };
+    let a_size = a.size();
+    let low = boundary.max(a_size as i64 - 1);
+    if low as i128 - boundary as i128 > a_size as i128 + 128 || low < limb_offset {
+        return false;
+    }
+
+    // Step 1: In-place inverse packed NTT across all limbs of column `a_col`.
+    let a_cols = a.cols();
+    let src_stride = 4 * n * a_cols;
+    let a_base_addr = cast_slice_mut::<_, u32>(a.raw_mut()).as_mut_ptr().wrapping_add(4 * n * a_col) as usize;
+    E::for_each(a_size, |limb| {
+        // SAFETY: tasks touch disjoint limbs of column `a_col`.
+        let slot = unsafe { std::slice::from_raw_parts_mut((a_base_addr as *mut u32).add(limb * src_stride), 4 * n) };
+        packed::inverse_in_place(table, n, slot);
+    });
+
+    // Step 2: Fused L1-tiled CRT + addend + shift + carry + ties-to-even normalization directly into `res`.
+    let res_shape = res.shape();
+    let res_stride = if res_shape.size() < 2 {
+        0
+    } else {
+        res_shape.scalar_offset(res_col, 1) - res_shape.scalar_offset(res_col, 0)
+    };
+    let res_ptr = res.base_mut_ptr().wrapping_add(res_shape.scalar_offset(res_col, 0));
+
+    let add_raw = addend.and_then(|(add, add_col)| {
+        if add.size() == 0 {
+            return None;
+        }
+        let add_shape = add.shape();
+        let add_stride = if add_shape.size() < 2 {
+            0
+        } else {
+            add_shape.scalar_offset(add_col, 1) - add_shape.scalar_offset(add_col, 0)
+        };
+        let add_ptr = add.base_ptr().wrapping_add(add_shape.scalar_offset(add_col, 0));
+        Some((add_ptr, add_stride, add.size()))
+    });
+
+    // SAFETY: `check_idft_normalize` verified shapes/bounds; `a` and `res` are disjoint exclusive views.
+    unsafe {
+        packed::carry_normalize_tiled::<E>(
+            table,
+            n,
+            b,
+            res_k,
+            res_offset,
+            a_base_addr as *const u32,
+            src_stride,
+            a_size,
+            res_ptr,
+            res_stride,
+            res.size(),
+            add_raw,
+        );
+    }
+    true
+}
+
 pub(crate) fn idft_compact_in_place<R: Ring>(
     module: &Module<NTT4x30Avx>,
     a: &mut VecZnxDftBackendMut<'_, NTT4x30Avx, R>,

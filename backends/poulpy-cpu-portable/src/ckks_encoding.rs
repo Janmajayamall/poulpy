@@ -316,6 +316,40 @@ macro_rules! impl_ckks_encoding {
                 )
                 .map_err(::poulpy_ckks::CKKSError::from)
             }
+
+            fn ckks_encoding_reim_fft_host_with_plan(
+                _module: &::poulpy_hal::layouts::Module<$be>,
+                plans: &Self::Plans,
+                values: &mut [F],
+            ) -> ::poulpy_ckks::CKKSResult<()> {
+                if values.len() < 2 || !values.len().is_power_of_two() {
+                    return Err(::poulpy_ckks::CKKSCompositionError::InvalidOperand {
+                        op: "ckks_encoding_reim_fft_host_with_plan",
+                        reason: format!("FFT buffer length must be a power of two >= 2, got {}", values.len()),
+                    }
+                    .into());
+                }
+                let (_, fft) = plans.for_slots(values.len() / 2)?;
+                ::poulpy_hal::api::ReimFFT::reim_fft(fft, values);
+                Ok(())
+            }
+
+            fn ckks_encoding_reim_ifft_host_with_plan(
+                _module: &::poulpy_hal::layouts::Module<$be>,
+                plans: &Self::Plans,
+                values: &mut [F],
+            ) -> ::poulpy_ckks::CKKSResult<()> {
+                if values.len() < 2 || !values.len().is_power_of_two() {
+                    return Err(::poulpy_ckks::CKKSCompositionError::InvalidOperand {
+                        op: "ckks_encoding_reim_ifft_host_with_plan",
+                        reason: format!("IFFT buffer length must be a power of two >= 2, got {}", values.len()),
+                    }
+                    .into());
+                }
+                let (_, fft) = plans.for_slots(values.len() / 2)?;
+                ::poulpy_hal::api::ReimIFFT::reim_ifft(fft, values);
+                Ok(())
+            }
         }
     };
 }

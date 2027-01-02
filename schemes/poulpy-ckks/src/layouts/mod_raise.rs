@@ -7,7 +7,7 @@ use poulpy_hal::layouts::{Backend, Module, PrepareHint, Ring, ScratchArena, Stan
 use crate::{
     CKKSResult,
     api::CKKSRightOperandPreparedFactory,
-    layouts::{BootstrappingContextPrepared, CKKSPlaintextOwned, CKKSRightOperandPrepared, EvalModPlan},
+    layouts::{BootstrappingContextPrepared, CKKSPlaintextOwned, CKKSRightOperandPrepared, EvalModPlan, GroupedPublicFftPlan},
 };
 
 /// What the modulus raise of a [`BootstrappingPlan`](crate::layouts::BootstrappingPlan) fixes, built by
@@ -24,6 +24,7 @@ pub struct ModRaisePlan {
     pub(crate) c2s_guard_bits: usize,
     pub(crate) sparse_secret_hamming_weight: Option<usize>,
     pub(crate) first_factor_on_raise: bool,
+    pub(crate) grouped_public_fft: bool,
     pub(crate) log_gap: usize,
     pub(crate) log_group_size: usize,
 }
@@ -53,6 +54,12 @@ impl ModRaisePlan {
     /// [`ModRaisePrepared`]. It consumes no modulus, and its switches replace the sparse-to-dense one.
     pub fn first_factor_on_raise(&self) -> bool {
         self.first_factor_on_raise
+    }
+
+    /// Whether the first CoeffsToSlots factor on the raise uses the public FFT grouped projection
+    /// ([`GroupedPublicFftPlan`]) and single-digit batched key switching.
+    pub fn grouped_public_fft(&self) -> bool {
+        self.grouped_public_fft
     }
 
     /// Logarithm of the coefficient stride to retain after the inbound switch. This implements either
@@ -118,6 +125,7 @@ impl<P> ModRaiseFirstFactor<P> {
 pub struct ModRaisePrepared<BE: Backend, Rg: Ring = Standard> {
     pub(crate) plan: ModRaisePlan,
     pub(crate) first_factor: Option<ModRaiseFirstFactor<CKKSRightOperandPrepared<BE, Rg>>>,
+    pub(crate) grouped_plan: Option<GroupedPublicFftPlan>,
 }
 
 /// Read access to the plan of a modulus raise and to its first factor.
@@ -126,9 +134,14 @@ pub trait CKKSModRaiseInfos<BE: Backend> {
     /// runs.
     fn mod_raise_plan(&self) -> &ModRaisePlan;
 
-    /// The prepared first CoeffsToSlots factor the raise applies, `None` when the plan leaves it to CoeffsToSlots. A
-    /// plan with [`ModRaisePlan::first_factor_on_raise`] takes one.
+    /// The prepared first CoeffsToSlots factor the raise applies, `None` when the plan leaves it to CoeffsToSlots
+    /// or uses [`Self::grouped_public_fft_plan`].
     fn first_factor(&self) -> Option<&ModRaiseFirstFactor<CKKSRightOperandPrepared<BE>>>;
+
+    /// The precomputed public FFT grouped projection plan when [`ModRaisePlan::grouped_public_fft`] is enabled.
+    fn grouped_public_fft_plan(&self) -> Option<&GroupedPublicFftPlan> {
+        None
+    }
 }
 
 impl<BE: Backend> CKKSModRaiseInfos<BE> for ModRaisePlan {
@@ -149,6 +162,10 @@ impl<BE: Backend> CKKSModRaiseInfos<BE> for ModRaisePrepared<BE> {
     fn first_factor(&self) -> Option<&ModRaiseFirstFactor<CKKSRightOperandPrepared<BE>>> {
         self.first_factor.as_ref()
     }
+
+    fn grouped_public_fft_plan(&self) -> Option<&GroupedPublicFftPlan> {
+        self.grouped_plan.as_ref()
+    }
 }
 
 impl<BE: Backend, F> CKKSModRaiseInfos<BE> for BootstrappingContextPrepared<BE, F> {
@@ -158,6 +175,10 @@ impl<BE: Backend, F> CKKSModRaiseInfos<BE> for BootstrappingContextPrepared<BE, 
 
     fn first_factor(&self) -> Option<&ModRaiseFirstFactor<CKKSRightOperandPrepared<BE>>> {
         self.mod_raise.first_factor()
+    }
+
+    fn grouped_public_fft_plan(&self) -> Option<&GroupedPublicFftPlan> {
+        self.mod_raise.grouped_public_fft_plan()
     }
 }
 

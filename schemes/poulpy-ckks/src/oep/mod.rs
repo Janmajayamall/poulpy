@@ -91,6 +91,11 @@ pub(crate) use derived::encoding::validate_slot_encoding;
 #[doc(hidden)]
 pub use derived::encoding::{decode_slot_coefficients, validate_coefficients, validate_slots, with_encoding_plans};
 #[doc(hidden)]
+pub use derived::linear_transformation::{
+    ckks_linear_transformation_eval_self_assign_derived, ckks_linear_transformation_eval_self_into_derived,
+    ckks_linear_transformation_eval_self_tmp_bytes_derived,
+};
+#[doc(hidden)]
 pub use derived::paco::{with_paco_branch, with_paco_branch_tmp_bytes};
 #[doc(hidden)]
 pub use derived::polynomial_evaluation::{
@@ -150,8 +155,16 @@ macro_rules! impl_ckks_reference_full {
         $crate::impl_ckks_reference_full!(@evaluation $be, $ring);
         $crate::impl_ckks_encryption_reference_full!($be, $ring);
     };
+    ($be:ty, $ring:ty, without_linear_transformation) => {
+        $crate::impl_ckks_reference_full!(@evaluation_without_lt $be, $ring);
+        $crate::impl_ckks_encryption_reference_full!($be, $ring);
+    };
     // A symbolic backend supplies its own encryption and decryption policy.
     (@evaluation $be:ty, $ring:ty) => {
+        $crate::impl_ckks_reference_full!(@evaluation_without_lt $be, $ring);
+        $crate::impl_ckks_linear_transformation_reference_full!($be, $ring);
+    };
+    (@evaluation_without_lt $be:ty, $ring:ty) => {
         $crate::impl_ckks_plaintext_vec_reference_full!($be, $ring);
         $crate::impl_ckks_copy_reference_full!($be, $ring);
         $crate::impl_ckks_add_reference_full!($be, $ring);
@@ -162,7 +175,6 @@ macro_rules! impl_ckks_reference_full {
         $crate::impl_ckks_inner_sum_reference_full!($be, $ring);
         $crate::impl_ckks_mul_reference_full!($be, $ring);
         $crate::impl_ckks_dot_product_reference_full!($be, $ring);
-        $crate::impl_ckks_linear_transformation_reference_full!($be, $ring);
         $crate::impl_ckks_factored_polynomial_evaluation_reference_full!($be, $ring);
         $crate::impl_ckks_polynomial_evaluation_derived_full!($be, $ring);
         $crate::impl_ckks_eval_mod_reference_full!($be, $ring);

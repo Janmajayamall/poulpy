@@ -1,7 +1,8 @@
 //! EvalMod as a bootstrapping step: its routes on the standard ring and the choice between the two rings.
 
 use poulpy_core::{
-    GLWEBytesOf, GLWECIEmbed, GLWECITrace, GLWEKeyswitch, GLWELinearTransformationBabyStepsBytesOf, GLWERotate, GLWESwitchDegree,
+    GLWEBytesOf, GLWECIEmbed, GLWECITrace, GLWECIWeightedConversion, GLWEKeyswitch, GLWELinearTransformationBabyStepsBytesOf,
+    GLWENormalize, GLWERotate, GLWESwitchDegree,
     layouts::{GLWELayout, GLWEToBackendMut, GLWEToBackendRef, GetTensorKey, LWEInfos, Rank, SetBSGSMeta, SetK},
 };
 use poulpy_hal::{
@@ -25,8 +26,9 @@ use crate::{
         masked::constant_degree,
         replicated::layout_at,
         validation::{
-            check_conversion_key_widths, check_eval_mod_on_ci, ensure_eval_round_interval, ensure_one_base2k, ensure_one_degree,
-            ensure_rank_one, ensure_scratch, eval_mod_standard, remove_guard_bits, required_tensor_key,
+            CIKeys, check_conversion_key_widths, check_eval_mod_on_ci, check_fused_ci_conversion_widths,
+            ensure_eval_round_interval, ensure_one_base2k, ensure_one_degree, ensure_rank_one, ensure_scratch, eval_mod_standard,
+            remove_guard_bits, required_tensor_key,
         },
     },
     oep::derived::dft::ckks_split_halves,
@@ -155,6 +157,9 @@ pub trait CKKSBootstrapEvalModReference<BE: Backend>: std::borrow::Borrow<Module
             + CKKSLinearTransformationOps<BE>
             + GLWEKeyswitch<BE>
             + GLWECITrace<BE>
+            + GLWECIWeightedConversion<BE>
+            + GLWENormalize<BE>
+            + GLWENormalize<BE, ConjugateInvariant>
             + GLWERotate<BE>
             + CKKSConjugateOps<BE>
             + CKKSSubOps<BE>
@@ -211,6 +216,9 @@ pub trait CKKSBootstrapEvalModReference<BE: Backend>: std::borrow::Borrow<Module
             + GLWEKeyswitch<BE>
             + GLWECITrace<BE>
             + GLWECIEmbed<BE>
+            + GLWECIWeightedConversion<BE>
+            + GLWENormalize<BE>
+            + GLWENormalize<BE, ConjugateInvariant>
             + GLWERotate<BE>
             + GLWESwitchDegree<BE>
             + CKKSRotateOps<BE>
@@ -277,14 +285,37 @@ pub trait CKKSBootstrapEvalModReference<BE: Backend>: std::borrow::Borrow<Module
         );
         let (standard, on_ci) = match plan.eval_mod_ci() {
             Some(eval_mod_ci) => {
-                let ci_keys = check_eval_mod_on_ci(OP, module, a, keys)?;
+                let ci_keys = check_eval_mod_on_ci(OP, module, a, eval_mod_ci.pre.is_fused_butterfly(), keys)?;
                 ckks_ensure_operand!(OP, a.k() <= res.k(), "takes an input no wider than its output");
-                let (tensor_key, trace_key, embed_key) = ci_keys;
                 // The conversion to the conjugate-invariant ring consumes its scale before EvalMod, at the scale of `a`.
                 let traced = a.k().as_usize().saturating_sub(eval_mod_ci.pre_consumed_bits());
-                check_conversion_key_widths(OP, trace_key, embed_key, eval_mod_plan.conversion_widths(traced))?;
-                let widest = eval_mod_plan.relinearization_k(traced.saturating_sub(a.log_delta()));
-                tensor_key_at::<BE, _, ConjugateInvariant>(OP, tensor_key, widest.into())?;
+                match &ci_keys {
+                    CIKeys::Standard {
+                        tensor_key,
+                        trace_key,
+                        embed_key,
+                    } => {
+                        check_conversion_key_widths(OP, *trace_key, *embed_key, eval_mod_plan.conversion_widths(traced))?;
+                        let widest = eval_mod_plan.relinearization_k(traced.saturating_sub(a.log_delta()));
+                        tensor_key_at::<BE, _, ConjugateInvariant>(OP, *tensor_key, widest.into())?;
+                    }
+                    CIKeys::Fused {
+                        tensor_key,
+                        trace,
+                        embed,
+                    } => {
+                        let reduced = traced.saturating_sub(eval_mod_plan.consumed_bits());
+                        let out_k = reduced.saturating_sub(eval_mod_ci.post.log_delta());
+                        let final_k = if plan.eval_round_plus() {
+                            out_k
+                        } else {
+                            out_k.saturating_sub(plan.c2s_guard_bits())
+                        };
+                        check_fused_ci_conversion_widths(OP, a.k().as_usize(), traced, reduced, final_k, trace, embed)?;
+                        let widest = eval_mod_plan.relinearization_k(traced.saturating_sub(a.log_delta()));
+                        tensor_key_at::<BE, _, ConjugateInvariant>(OP, *tensor_key, widest.into())?;
+                    }
+                }
                 (None, Some((eval_mod_ci, ci_keys)))
             }
             None => {
@@ -325,7 +356,16 @@ pub trait CKKSBootstrapEvalModReference<BE: Backend>: std::borrow::Borrow<Module
                 }
             }
         } else if let Some((eval_mod_ci, ci_keys)) = on_ci {
-            eval_mod_on_ci(module, res, a, plan, eval_mod_ci, ci_keys, keys, scratch)?;
+            let fused_canonical_k = eval_mod_on_ci(module, res, a, plan, eval_mod_ci, ci_keys, keys, scratch)?;
+            if !plan.eval_round_plus() {
+                plan.stamp_eval_mod_output(OP, res)?;
+                if let Some(final_k) = fused_canonical_k
+                    && res.k().as_usize() == final_k
+                {
+                    res.set_canonical(true);
+                }
+            }
+            return Ok(());
         }
         if !plan.eval_round_plus() {
             plan.stamp_eval_mod_output(OP, res)?;

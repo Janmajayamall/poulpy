@@ -33,6 +33,7 @@ macro_rules! assert_glwe_eq {
     }};
 }
 
+mod accelerated_primitives;
 mod automorphism;
 mod coarsened;
 mod conversion;
@@ -48,6 +49,7 @@ mod operations;
 mod preparation;
 mod structure;
 
+pub use accelerated_primitives::*;
 pub use automorphism::*;
 pub use coarsened::*;
 pub use conversion::*;

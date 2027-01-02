@@ -1345,6 +1345,9 @@ poulpy_cpu_portable::impl_cpu_core_defaults!(super::FFT64Avx512);
 ::poulpy_core::impl_glwe_mul_monomial_sum_derived_full!(super::FFT64Avx512);
 ::poulpy_core::impl_glwe_mul_xp_minus_one_reference_full!(super::FFT64Avx512);
 ::poulpy_core::impl_glwe_ci_conversion_reference_full!(super::FFT64Avx512);
+::poulpy_core::impl_glwe_direct_linear_reference_full!(super::FFT64Avx512);
+::poulpy_core::impl_glwe_keyswitch_batch_reference_full!(super::FFT64Avx512);
+::poulpy_core::impl_glwe_ci_weighted_conversion_reference_full!(super::FFT64Avx512);
 poulpy_cpu_portable::impl_cpu_core_defaults!(super::NTT4x30Avx512);
 ::poulpy_core::impl_conversion_reference_full!(super::NTT4x30Avx512);
 ::poulpy_core::impl_lwe_keyswitch_reference_full!(super::NTT4x30Avx512);
@@ -1357,6 +1360,9 @@ poulpy_cpu_portable::impl_cpu_core_defaults!(super::NTT4x30Avx512);
 ::poulpy_core::impl_glwe_mul_monomial_sum_derived_full!(super::NTT4x30Avx512);
 ::poulpy_core::impl_glwe_mul_xp_minus_one_reference_full!(super::NTT4x30Avx512);
 ::poulpy_core::impl_glwe_ci_conversion_reference_full!(super::NTT4x30Avx512);
+::poulpy_core::impl_glwe_direct_linear_reference_full!(super::NTT4x30Avx512);
+::poulpy_core::impl_glwe_keyswitch_batch_reference_full!(super::NTT4x30Avx512);
+::poulpy_core::impl_glwe_ci_weighted_conversion_reference_full!(super::NTT4x30Avx512);
 #[cfg(feature = "enable-ifma")]
 poulpy_cpu_portable::impl_cpu_core_defaults!(super::NTT3x42Ifma);
 #[cfg(feature = "enable-ifma")]
@@ -1381,6 +1387,12 @@ poulpy_cpu_portable::impl_cpu_core_defaults!(super::NTT3x42Ifma);
 ::poulpy_core::impl_glwe_mul_xp_minus_one_reference_full!(super::NTT3x42Ifma);
 #[cfg(feature = "enable-ifma")]
 ::poulpy_core::impl_glwe_ci_conversion_reference_full!(super::NTT3x42Ifma);
+#[cfg(feature = "enable-ifma")]
+::poulpy_core::impl_glwe_direct_linear_reference_full!(super::NTT3x42Ifma);
+#[cfg(feature = "enable-ifma")]
+::poulpy_core::impl_glwe_keyswitch_batch_reference_full!(super::NTT3x42Ifma);
+#[cfg(feature = "enable-ifma")]
+::poulpy_core::impl_glwe_ci_weighted_conversion_reference_full!(super::NTT3x42Ifma);
 #[cfg(feature = "enable-rayon")]
 poulpy_cpu_portable::impl_cpu_core_defaults!(super::FFT64Avx512Rayon);
 #[cfg(feature = "enable-rayon")]
@@ -1406,6 +1418,12 @@ poulpy_cpu_portable::impl_cpu_core_defaults!(super::FFT64Avx512Rayon);
 #[cfg(feature = "enable-rayon")]
 ::poulpy_core::impl_glwe_ci_conversion_reference_full!(super::FFT64Avx512Rayon);
 #[cfg(feature = "enable-rayon")]
+::poulpy_core::impl_glwe_direct_linear_reference_full!(super::FFT64Avx512Rayon);
+#[cfg(feature = "enable-rayon")]
+::poulpy_core::impl_glwe_keyswitch_batch_reference_full!(super::FFT64Avx512Rayon);
+#[cfg(feature = "enable-rayon")]
+::poulpy_core::impl_glwe_ci_weighted_conversion_reference_full!(super::FFT64Avx512Rayon);
+#[cfg(feature = "enable-rayon")]
 poulpy_cpu_portable::impl_cpu_core_defaults!(super::NTT4x30Avx512Rayon);
 #[cfg(feature = "enable-rayon")]
 ::poulpy_core::impl_conversion_reference_full!(super::NTT4x30Avx512Rayon);
@@ -1429,6 +1447,12 @@ poulpy_cpu_portable::impl_cpu_core_defaults!(super::NTT4x30Avx512Rayon);
 ::poulpy_core::impl_glwe_mul_xp_minus_one_reference_full!(super::NTT4x30Avx512Rayon);
 #[cfg(feature = "enable-rayon")]
 ::poulpy_core::impl_glwe_ci_conversion_reference_full!(super::NTT4x30Avx512Rayon);
+#[cfg(feature = "enable-rayon")]
+::poulpy_core::impl_glwe_direct_linear_reference_full!(super::NTT4x30Avx512Rayon);
+#[cfg(feature = "enable-rayon")]
+::poulpy_core::impl_glwe_keyswitch_batch_reference_full!(super::NTT4x30Avx512Rayon);
+#[cfg(feature = "enable-rayon")]
+::poulpy_core::impl_glwe_ci_weighted_conversion_reference_full!(super::NTT4x30Avx512Rayon);
 #[cfg(all(feature = "enable-ifma", feature = "enable-rayon"))]
 mod ifma_rayon_defaults {
     use super::super::NTT3x42IfmaRayon;
@@ -1473,6 +1497,12 @@ mod ifma_rayon_defaults {
 ::poulpy_core::impl_glwe_mul_xp_minus_one_reference_full!(super::NTT3x42IfmaRayon);
 #[cfg(all(feature = "enable-ifma", feature = "enable-rayon"))]
 ::poulpy_core::impl_glwe_ci_conversion_reference_full!(super::NTT3x42IfmaRayon);
+#[cfg(all(feature = "enable-ifma", feature = "enable-rayon"))]
+::poulpy_core::impl_glwe_direct_linear_reference_full!(super::NTT3x42IfmaRayon);
+#[cfg(all(feature = "enable-ifma", feature = "enable-rayon"))]
+::poulpy_core::impl_glwe_keyswitch_batch_reference_full!(super::NTT3x42IfmaRayon);
+#[cfg(all(feature = "enable-ifma", feature = "enable-rayon"))]
+::poulpy_core::impl_glwe_ci_weighted_conversion_reference_full!(super::NTT3x42IfmaRayon);
 #[cfg(all(feature = "enable-ifma", feature = "enable-rayon"))]
 poulpy_cpu_portable::impl_cpu_core_defaults!(super::NTT3x42IfmaRayon, ConjugateInvariant);
 #[cfg(all(feature = "enable-ifma", feature = "enable-rayon"))]

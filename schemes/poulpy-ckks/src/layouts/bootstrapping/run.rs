@@ -1,13 +1,14 @@
 //! A compiled bootstrap bound to its message, the operand of the steps.
 
-use poulpy_core::layouts::{LinearTransformation, LinearTransformationPlan};
+use poulpy_core::layouts::{GLWEDirectLinearDiagonalsPrepared, LinearTransformation, LinearTransformationPlan};
 use poulpy_hal::layouts::Backend;
 
 use crate::{
     CKKSResult, GLWEPlaintextMeta, SetCKKSInfos, SlotsKind, ckks_ensure_operand, ckks_log_delta,
     layouts::{
         CKKSDFTFactors, CKKSEvalModInfos, CKKSModRaiseInfos, CKKSPlaintextOwned, CKKSRightOperandPrepared, DFTMatrixPrepared,
-        DFTPlan, Decode, Encode, EncodedLut, EvalMod, EvalModPlan, ModRaiseFirstFactor, ModRaisePlan, Split, Standard,
+        DFTPlan, Decode, Encode, EncodedLut, EvalMod, EvalModPlan, GroupedPublicFftPlan, ModRaiseFirstFactor, ModRaisePlan,
+        Split, Standard,
         eval_mod::EvalModType,
         validation::{functional_output_contract, remove_guard_bits},
     },
@@ -30,6 +31,16 @@ impl<BE: Backend, F> BootstrappingRun<'_, BE, F> {
     /// [`stamp_eval_mod_output`](CKKSEvalModInfos::stamp_eval_mod_output) on the sum, which removes the guard bits.
     pub fn bypass(&self) -> Option<&DFTMatrixPrepared<BE, Encode, Split>> {
         self.context.coeffs_to_slots_bypass()
+    }
+
+    /// Prepared public integer diagonals for direct SlotsToCoeffs stages, if enabled.
+    pub fn direct_s2c_diagonals(&self) -> &[GLWEDirectLinearDiagonalsPrepared<BE::OwnedBuf, BE>] {
+        self.context.direct_s2c_diagonals()
+    }
+
+    /// Pre-S2C power-of-two input amplification exponent.
+    pub fn input_log_amplify(&self) -> usize {
+        self.context.input_log_amplify()
     }
 }
 
@@ -98,6 +109,10 @@ impl<BE: Backend, F> CKKSModRaiseInfos<BE> for BootstrappingRun<'_, BE, F> {
 
     fn first_factor(&self) -> Option<&ModRaiseFirstFactor<CKKSRightOperandPrepared<BE>>> {
         CKKSModRaiseInfos::first_factor(self.context)
+    }
+
+    fn grouped_public_fft_plan(&self) -> Option<&GroupedPublicFftPlan> {
+        CKKSModRaiseInfos::grouped_public_fft_plan(self.context)
     }
 }
 

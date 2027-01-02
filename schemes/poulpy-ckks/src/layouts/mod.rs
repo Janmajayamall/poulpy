@@ -126,6 +126,7 @@ pub(crate) mod dft_matrices;
 mod encoding_buffer;
 pub mod eval_mod;
 pub mod functional_bootstrapping;
+pub mod grouped_raise;
 pub(crate) mod masked;
 pub use masked::ckks_encode_host_constants;
 pub mod mod_raise;
@@ -148,8 +149,8 @@ pub use bootstrapping::{
 };
 pub use bootstrapping_keys::{
     BootstrappingKeySet, BootstrappingKeys, BootstrappingKeysLayout, BootstrappingKeysPrepared, BootstrappingLinearKeys,
-    BootstrappingSecrets, CKKSFoldKeysLayout, EncapsulationKeys, EncapsulationKeysLayout, FoldSecrets, RingSwitchKeySet,
-    RingSwitchKeys, RingSwitchKeysLayout, RingSwitchKeysPrepared,
+    BootstrappingSecrets, CKKSFoldKeysLayout, EncapsulationKeys, EncapsulationKeysLayout, FoldSecrets, FusedCIConversionKeys,
+    FusedCIConversionLayout, RingSwitchKeySet, RingSwitchKeys, RingSwitchKeysLayout, RingSwitchKeysPrepared,
 };
 #[allow(deprecated)]
 pub use ciphertext::CKKSRingCiphertext;
@@ -174,6 +175,7 @@ pub(crate) use encoding_buffer::{
 pub use eval_mod::{CKKSEvalModInfos, EvalMod, EvalModBase, EvalModPlan, EvalModPoly, EvalModType, ckks_eval_mod_compile};
 pub use functional_bootstrapping::EncodedLut;
 pub(crate) use functional_bootstrapping::EncodedLutKind;
+pub use grouped_raise::GroupedPublicFftPlan;
 pub use mod_raise::{CKKSModRaiseInfos, ModRaiseFirstFactor, ModRaisePlan, ModRaisePrepared};
 #[allow(deprecated)]
 pub use mul::CKKSPreparedRight;

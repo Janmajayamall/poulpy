@@ -50,8 +50,9 @@ fn validate_compile_inputs<F>(
         slots <= full_slots && full_slots.is_multiple_of(slots),
         "linear-transformation slot count {slots} must divide the ring's {full_slots} CKKS slots",
     );
-    if let LinearTransformationStrategy::Bsgs { giant_step } | LinearTransformationStrategy::BsgsPowersOfTwo { giant_step } =
-        strategy
+    if let LinearTransformationStrategy::Bsgs { giant_step }
+    | LinearTransformationStrategy::BsgsCentered { giant_step }
+    | LinearTransformationStrategy::BsgsPowersOfTwo { giant_step } = strategy
     {
         ckks_ensure_operand!(op, giant_step > 0, "linear-transformation giant step must be non-zero");
     }

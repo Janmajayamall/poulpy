@@ -128,6 +128,13 @@ mod bootstrapping_presets {
         bootstrapping_presets_meet_precision::<crate::NTT4x30Avx>();
     }
 
+    #[cfg(feature = "enable-rayon")]
+    #[test]
+    #[ignore = "runs a full logN16 bootstrap per preset; opt in with --ignored"]
+    fn ntt4x30_rayon_presets_meet_precision() {
+        bootstrapping_presets_meet_precision::<crate::NTT4x30AvxRayon>();
+    }
+
     #[test]
     #[ignore = "runs a full logN16 bootstrap per preset; opt in with --ignored"]
     fn fft64_presets_meet_precision() {

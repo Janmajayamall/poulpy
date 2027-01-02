@@ -37,15 +37,16 @@ use crate::{
 };
 use num_traits::{Float, FromPrimitive, ToPrimitive};
 use poulpy_core::{
-    GLWEAutomorphism, GLWEAutomorphismKeyEncryptSk, GLWECIKeyEncryptSk, GLWEDecrypt, GLWEFill, GLWEKeyswitch, GLWENormalize,
-    GLWESub, GLWESwitchingKeyEncryptSk, GLWETensorKeyEncryptSk,
+    GLWEAutomorphism, GLWEAutomorphismKeyEncryptSk, GLWECIKeyEncryptSk, GLWECIWeightedConversion, GLWEDecrypt, GLWEDirectLinear,
+    GLWEFill, GLWEKeyswitch, GLWEKeyswitchBatch, GLWENormalize, GLWESub, GLWESwitchingKeyEncryptSk, GLWETensorKeyEncryptSk,
     api::{
         GLWEAutomorphismKeyPreparedFactory, GLWECIKeyPreparedFactory, GLWESecretPreparedFactory, GLWESwitchingKeyPreparedFactory,
         GLWETensorKeyPreparedFactory,
     },
     layouts::{
         BackendGLWESecret, Base2K, Degree, GGLWEInfos, GLWEAutomorphismKeyAlloc, GLWEAutomorphismKeyPrepared,
-        GLWECIEmbedKeyAlloc, GLWECIEmbedKeyPrepared, GLWECITraceKeyAlloc, GLWECITraceKeyPrepared, GLWEInfos, GLWELayout,
+        GLWECIEmbedKeyAlloc, GLWECIEmbedKeyPrepared, GLWECITraceKeyAlloc, GLWECITraceKeyPrepared, GLWECIWeightedEmbedPrepared,
+        GLWECIWeightedTracePrepared, GLWEDirectLinearStagePrepared, GLWEInfos, GLWEKeyswitchBatchPrepared, GLWELayout,
         GLWEPlaintextAlloc, GLWESecretAlloc, GLWESecretToBackendRef, GLWESwitchingKeyAlloc, GLWESwitchingKeyPrepared,
         GLWETensorKeyAlloc, GLWETensorKeyPrepared, GetAutomorphismKey, GetTensorKey, LWEInfos, LinearTransformationPlan,
         ModuleCoreAlloc, Rank, TorusPrecision,
@@ -166,7 +167,13 @@ pub const MUL_CONST: (f64, f64) = (0.271_828_182_845_904_5, -0.141_421_356_237_3
 /// float quantization targets `i64`/`i128` limbs. A backend with a narrower
 /// coefficient word needs its own codec, and its own suites.
 pub trait TestContextBackend:
-    Backend<OwnedBuf = AlignedBuf, ZnxWord = i64> + HostBackend + HostStaged + Send + Sync + 'static
+    Backend<OwnedBuf = AlignedBuf, ZnxWord = i64>
+    + crate::oep::CKKSEncodingImpl<f64, Standard>
+    + HostBackend
+    + HostStaged
+    + Send
+    + Sync
+    + 'static
 where
     ScratchOwned<Self>: ScratchOwnedAlloc<Self>,
 {
@@ -174,7 +181,13 @@ where
 
 impl<BE> TestContextBackend for BE
 where
-    BE: Backend<OwnedBuf = AlignedBuf, ZnxWord = i64> + HostBackend + HostStaged + Send + Sync + 'static,
+    BE: Backend<OwnedBuf = AlignedBuf, ZnxWord = i64>
+        + crate::oep::CKKSEncodingImpl<f64, Standard>
+        + HostBackend
+        + HostStaged
+        + Send
+        + Sync
+        + 'static,
     ScratchOwned<BE>: ScratchOwnedAlloc<BE>,
 {
 }
@@ -273,12 +286,24 @@ impl<BE: Backend, M, Rg: Ring> TestContextSharedModule<BE, Rg> for M where
 /// Aggregates all `Module<BE>` capabilities needed by the CKKS test suite on standard-ring operands:
 /// the shared ones plus EvalMod and the standard-only conjugation and `i`.
 pub trait TestContextModule<BE: Backend>:
-    TestContextSharedModule<BE> + CKKSEvalModOps<BE> + CKKSConjugateOps<BE> + CKKSImagOps<BE>
+    TestContextSharedModule<BE>
+    + CKKSEvalModOps<BE>
+    + CKKSConjugateOps<BE>
+    + CKKSImagOps<BE>
+    + GLWEDirectLinear<BE>
+    + GLWEKeyswitchBatch<BE>
+    + GLWECIWeightedConversion<BE>
 {
 }
 
 impl<BE: Backend, M> TestContextModule<BE> for M where
-    M: TestContextSharedModule<BE> + CKKSEvalModOps<BE> + CKKSConjugateOps<BE> + CKKSImagOps<BE>
+    M: TestContextSharedModule<BE>
+        + CKKSEvalModOps<BE>
+        + CKKSConjugateOps<BE>
+        + CKKSImagOps<BE>
+        + GLWEDirectLinear<BE>
+        + GLWEKeyswitchBatch<BE>
+        + GLWECIWeightedConversion<BE>
 {
 }
 
@@ -946,6 +971,14 @@ where
     fn keys_layout(&self) -> Option<&BootstrappingKeysLayout> {
         self.keys.keys_layout()
     }
+
+    fn direct_s2c_stages(&self) -> Option<&[GLWEDirectLinearStagePrepared<BE::OwnedBuf, BE>]> {
+        self.keys.direct_s2c_stages()
+    }
+
+    fn first_factor_batch(&self) -> Option<&GLWEKeyswitchBatchPrepared<BE::OwnedBuf, BE>> {
+        self.keys.first_factor_batch()
+    }
 }
 
 impl<'a, BE, K, T, C> BootstrappingKeys<BE> for LoggedBootstrappingKeys<'a, K, T, C>
@@ -970,6 +1003,15 @@ where
 
     fn conversion_keys(&self) -> Option<(&Self::TraceKey, &Self::EmbedKey)> {
         self.keys.conversion_keys()
+    }
+
+    fn fused_ci_conversion(
+        &self,
+    ) -> Option<(
+        &GLWECIWeightedTracePrepared<BE::OwnedBuf, BE>,
+        &GLWECIWeightedEmbedPrepared<BE::OwnedBuf, BE>,
+    )> {
+        self.keys.fused_ci_conversion()
     }
 }
 

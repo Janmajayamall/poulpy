@@ -120,6 +120,12 @@ pub enum EvalModType {
     /// scale `2^44` with 8 bits of budget, and no inverse, scaling or packing. That gain excludes EvalRound+ and LUTs,
     /// which read the input at `1/K`.
     CompactCos,
+    /// Variable-scale variant of [`CompactCos`](Self::CompactCos): evaluates the same monic degree-32 even base and
+    /// three angle doublings (`K = 16`, `log_msg_ratio = 13`) using an explicit per-level scale schedule
+    /// `[s_0, ..., s_7]` where `s_i` is the log2 scale on entry to level `i`. Exact `i128` affine quartics align the
+    /// shared powers `(z, t, q)` directly to scale `s_3` without intermediate plaintext products, and each double angle
+    /// folds its factor of 2 into its single post-relinearization rescale.
+    CompactCosScaled([usize; 8]),
     /// Continuous Chebyshev approximation of `1/(2π)·sin(2π·x)` over `[−K, K]`.
     /// Implemented as the equivalent shifted cosine
     /// `cos(2π·(x − 1/4))`, which keeps the same target while using the full
@@ -321,6 +327,9 @@ impl EvalModPlan {
     /// for the [`SplitStrategy`], so this is exact for `MinMult` as well as
     /// `MinDepth`); it matches the depth of the compiled [`EvalMod::eval_depth`].
     pub fn eval_depth(&self) -> usize {
+        if let EvalModType::CompactCosScaled(scales) = self.eval_mod_type {
+            return scales.len();
+        }
         if let Some((_, depth)) = self.compact_cost() {
             return depth + self.f_mod_log_interval_reduction;
         }
@@ -333,7 +342,7 @@ impl EvalModPlan {
     /// Scaling of the transform feeding this EvalMod plan.
     pub fn input_scaling(&self) -> Result<f64> {
         ensure!(self.f_mod_interval > 0, "EvalModPlan: f_mod_interval must be > 0");
-        let gain = if self.eval_mod_type == EvalModType::CompactCos {
+        let gain = if matches!(self.eval_mod_type, EvalModType::CompactCos | EvalModType::CompactCosScaled(_)) {
             compact_cosine::GAIN
         } else {
             1.0
@@ -347,9 +356,9 @@ impl EvalModPlan {
     }
 
     /// Why a LUT cannot take its input from the transform feeding this EvalMod, `None` when it can: a LUT reads it at
-    /// `1/K`, without the gain of [`EvalModType::CompactCos`].
+    /// `1/K`, without the gain of [`EvalModType::CompactCos`] or [`EvalModType::CompactCosScaled`].
     pub(crate) fn lut_refusal(&self) -> Option<&'static str> {
-        (self.eval_mod_type == EvalModType::CompactCos)
+        matches!(self.eval_mod_type, EvalModType::CompactCos | EvalModType::CompactCosScaled(_))
             .then_some("a LUT reads its input scaled by 1/K, and a CompactCos EvalMod scales it by another factor")
     }
 
@@ -396,6 +405,44 @@ impl EvalModPlan {
                 "CompactCos takes K = 16, degree 32, three range-extension steps, a 13-bit message ratio, coefficients \
                  at scale 2^44 with 8 bits of budget and the full layout, without inverse or scaling"
             ),
+            EvalModType::CompactCosScaled(scales) => {
+                ensure!(
+                    self.f_mod_interval == 16
+                        && self.f_mod_degree == 32
+                        && self.f_mod_log_interval_reduction == 3
+                        && self.log_msg_ratio == 13
+                        && self.f_mod_inv_degree.is_none()
+                        && self.scaling.is_none()
+                        && self.coeffs_meta.log_delta() == compact_cosine::COEFF_LOG_DELTA
+                        && self.coeffs_meta.log_budget() == compact_cosine::COEFF_LOG_BUDGET
+                        && self.slot_layout() == SlotLayout::Full,
+                    "CompactCos takes K = 16, degree 32, three range-extension steps, a 13-bit message ratio, coefficients \
+                     at scale 2^44 with 8 bits of budget and the full layout, without inverse or scaling"
+                );
+                ensure!(
+                    scales[0] == self.f_mod_log_delta
+                        && scales[1] >= scales[0]
+                        && scales[2] == scales[1]
+                        && scales[2] >= scales[3]
+                        && scales[3] >= scales[4]
+                        && scales[4] >= scales[5]
+                        && scales[5] >= scales[6]
+                        && scales[6] >= scales[7]
+                        && scales[7] <= scales[0]
+                        && 2 * scales[7] >= scales[0]
+                        && scales.iter().all(|&s| s >= compact_cosine::COEFF_LOG_DELTA),
+                    "CompactCosScaled scales {scales:?} violate monotonicity, entry-scale match (f_mod_log_delta = {}), or 44-bit constant floor",
+                    self.f_mod_log_delta
+                );
+                for i in 0..8 {
+                    let next = if i == 7 { scales[0] } else { scales[i + 1] };
+                    ensure!(
+                        2 * scales[i] >= next + usize::from(i >= 5),
+                        "CompactCosScaled level {i}: 2*{} < next scale {next}",
+                        scales[i]
+                    );
+                }
+            }
         }
         ensure!(
             self.eval_mod_type != EvalModType::CosHKEven || self.even_base_fits_plan(),
@@ -444,9 +491,29 @@ impl EvalModPlan {
         }
     }
 
+    /// Live torus widths `K[0..=8]` of [`EvalModType::CompactCosScaled`] starting from an input
+    /// with `log_budget` bits of budget (`K[i] = log_budget_i + scales[i]` for `i < 8`, and
+    /// `K[8] = log_budget_8 + scales[0]`), or `None` for other types.
+    pub(crate) fn scaled_widths(&self, log_budget: usize) -> Option<[usize; 9]> {
+        let EvalModType::CompactCosScaled(scales) = self.eval_mod_type else {
+            return None;
+        };
+        let mut k = [0usize; 9];
+        let mut budget = log_budget;
+        for i in 0..8 {
+            k[i] = budget + scales[i];
+            budget = budget.saturating_sub(scales[i]);
+        }
+        k[8] = budget + scales[0];
+        Some(k)
+    }
+
     /// Widest ciphertext this EvalMod relinearizes, in bits, on an input of `log_budget` bits of budget: it relabels
     /// its input at its own scale and keeps that budget.
     pub(crate) fn relinearization_k(&self, log_budget: usize) -> usize {
+        if let Some(k) = self.scaled_widths(log_budget) {
+            return k[..8].iter().copied().max().unwrap_or(0);
+        }
         log_budget + self.f_mod_log_delta
     }
 
@@ -488,6 +555,9 @@ impl EvalModPlan {
     /// its `T₂` fold included, and each double angle one bit cheaper. Computed
     /// analytically; matches the compiled [`EvalMod::consumed_bits`].
     pub fn consumed_bits(&self) -> usize {
+        if let EvalModType::CompactCosScaled(scales) = self.eval_mod_type {
+            return scales.iter().sum();
+        }
         let power = self.power_step_log_delta();
         if let Some((spent, _)) = self.compact_cost() {
             return spent + self.f_mod_log_interval_reduction * power;
@@ -582,7 +652,7 @@ impl EvalModPlan {
     /// than `2d` together; the fold of an even base, each range-extension step and
     /// each part of a complex polynomial add theirs.
     pub fn max_ciphertext_products(&self) -> usize {
-        if self.eval_mod_type == EvalModType::CompactCos {
+        if matches!(self.eval_mod_type, EvalModType::CompactCos | EvalModType::CompactCosScaled(_)) {
             return compact_cosine::PRODUCTS + self.f_mod_log_interval_reduction;
         }
         let (degree, fold) = self.encoded_base_degree();
@@ -613,7 +683,7 @@ impl EvalModPlan {
     /// Constant added before evaluating the centred base polynomial.
     pub fn input_offset<F: CKKSScalar>(&self) -> Option<F> {
         match self.eval_mod_type {
-            EvalModType::CompactCos => {
+            EvalModType::CompactCos | EvalModType::CompactCosScaled(_) => {
                 let four_k = self.f_mod_interval.checked_mul(4).and_then(F::from_usize)?;
                 Some(-(F::from_f64(compact_cosine::GAIN)? / four_k))
             }
@@ -1041,7 +1111,7 @@ where
             Polynomial::new_with_parity(Basis::Chebyshev, coeffs, Parity::Even)
         }
         // The program is an even polynomial of degree 32 in `x`, which its interpolation at that degree recovers.
-        EvalModType::CompactCos => {
+        EvalModType::CompactCos | EvalModType::CompactCosScaled(_) => {
             let (program, table) = compact.insert((compact_cosine::program()?, compact_table::<F>()?));
             let base = Polynomial::chebyshev_interpolate_with_cos(
                 lit.f_mod_degree,
@@ -1059,7 +1129,7 @@ where
         // The phase-shifted cosine is not even, so keep all coefficients.
         EvalModType::CosCheby => f_mod_poly.parity = Parity::Full,
         EvalModType::CosHK => {}
-        EvalModType::CosHKEven | EvalModType::CompactCos => {
+        EvalModType::CosHKEven | EvalModType::CompactCos | EvalModType::CompactCosScaled(_) => {
             for coeff in f_mod_poly.coeffs.iter_mut().skip(1).step_by(2) {
                 *coeff = F::zero();
             }
@@ -1171,6 +1241,9 @@ impl<F, P> EvalMod<F, P> {
     /// the chosen [`SplitStrategy`] — so this is exact for `MinMult` as well as
     /// `MinDepth` (a `MinMult` split can cost one extra level).
     pub fn eval_depth(&self) -> usize {
+        if let EvalModType::CompactCosScaled(scales) = self.plan.eval_mod_type {
+            return scales.len();
+        }
         let base = match &self.f_mod_base {
             EvalModBase::Bsgs(bsgs) => bsgs.eval_depth(),
             EvalModBase::Factored { program, .. } => {
@@ -1190,6 +1263,9 @@ impl<F, P> EvalMod<F, P> {
     /// weighted replay of its base. Matches the actual runtime consumption and
     /// [`EvalModPlan::consumed_bits`].
     pub fn consumed_bits(&self) -> usize {
+        if let EvalModType::CompactCosScaled(scales) = self.plan.eval_mod_type {
+            return scales.iter().sum();
+        }
         let coeff = ckks_log_delta(&self.plan.coeffs_meta.meta);
         let log_delta = self.plan.f_mod_log_delta;
         let power = self.plan.power_step_log_delta();

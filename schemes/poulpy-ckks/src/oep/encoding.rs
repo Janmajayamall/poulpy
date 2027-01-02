@@ -115,6 +115,18 @@ pub unsafe trait CKKSEncodingImpl<F: CKKSEncodingScalar, Rg: Ring = Standard>: B
         values: &mut CKKSEncodingBufferBackendMut<'_, Self, F>,
     ) -> Result<()>;
 
+    /// Executes the raw negacyclic forward Reim FFT of half-length `m = values.len() / 2` in place
+    /// on a host slice `[re[0..m], im[0..m]]`, using the cached `plans` with no slot permutation.
+    ///
+    /// Used by host-side transform setup and public grouped-raise FFT projections so every backend
+    /// reuses its cached bit-exact negacyclic FFT tables.
+    fn ckks_encoding_reim_fft_host_with_plan(module: &Module<Self>, plans: &Self::Plans, values: &mut [F]) -> Result<()>;
+
+    /// Executes the raw negacyclic inverse Reim IFFT of half-length `m = values.len() / 2` in place
+    /// on a host slice `[re[0..m], im[0..m]]`, using the cached `plans` with no slot permutation
+    /// or `1/m` normalization.
+    fn ckks_encoding_reim_ifft_host_with_plan(module: &Module<Self>, plans: &Self::Plans, values: &mut [F]) -> Result<()>;
+
     /// Encodes a public plaintext. With `capture` this selects
     /// `Self::ckks_encode_slots_with_role` with the plaintext role.
     /// Otherwise it selects [`Self::ckks_materialize_slots_into`] directly.

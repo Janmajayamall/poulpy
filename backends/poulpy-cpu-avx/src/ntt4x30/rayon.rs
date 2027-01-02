@@ -10,8 +10,14 @@ use poulpy_hal::{
 
 use super::{NTT4x30Avx, NTT4x30AvxRayon, convolution, vec_znx_dft, vmp};
 
-poulpy_cpu_rayon::impl_packed_ntt4x30_base!(NTT4x30Avx, Standard, drivers, cnv_apply_dft_sum);
-poulpy_cpu_rayon::impl_packed_ntt4x30_base!(NTT4x30Avx, ConjugateInvariant, drivers, cnv_apply_dft_sum);
+poulpy_cpu_rayon::impl_packed_ntt4x30_base!(NTT4x30Avx, Standard, drivers, cnv_apply_dft_sum, try_idft_normalize_fast);
+poulpy_cpu_rayon::impl_packed_ntt4x30_base!(
+    NTT4x30Avx,
+    ConjugateInvariant,
+    drivers,
+    cnv_apply_dft_sum,
+    try_idft_normalize_fast
+);
 
 /// The drivers bound by [`poulpy_cpu_rayon::impl_packed_ntt4x30_base!`], under the names and arguments of `PackedNtt4x30Base`.
 #[allow(clippy::too_many_arguments)]
@@ -86,6 +92,27 @@ mod drivers {
         NTT4x30Avx: NttDFTExecute<NttTable<Primes30, R>> + NttDFTExecute<NttTableInv<Primes30, R>>,
     {
         vec_znx_dft::idft_limb_compact::<R>(module, n, slot, tmp)
+    }
+
+    pub(super) fn try_idft_normalize_fast<R: Ring, BE: PackedWord, E: TaskExecutor>(
+        base: &Module<NTT4x30Avx>,
+        res: &mut poulpy_hal::layouts::VecZnxBackendMut<'_, BE, R>,
+        res_base2k: usize,
+        res_k: usize,
+        res_offset: i64,
+        res_col: usize,
+        a: &mut VecZnxDftBackendMut<'_, BE, R>,
+        a_col: usize,
+        a_base2k: usize,
+        addend: Option<(&VecZnxBackendRef<'_, BE, R>, usize)>,
+    ) -> bool
+    where
+        for<'a> BE::BufRef<'a>: HostDataRef,
+        for<'a> BE::BufMut<'a>: HostDataMut,
+    {
+        vec_znx_dft::try_idft_normalize_fast::<R, BE, E>(
+            base, res, res_base2k, res_k, res_offset, res_col, a, a_col, a_base2k, addend,
+        )
     }
 
     pub(super) fn cnv_pvec_left_prepare<R: Ring, BE: PackedWord, E: TaskExecutor>(

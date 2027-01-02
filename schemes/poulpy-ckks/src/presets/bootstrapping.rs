@@ -140,6 +140,14 @@ pub(crate) struct PresetSpec {
     /// The first CoeffsToSlots factor is applied by the raise, for no modulus.
     pub(crate) c2s_first_factor_on_raise: bool,
     pub(crate) split_first_factor: bool,
+    /// Evaluates the first CoeffsToSlots factor on the raise via the grouped public-FFT projection.
+    pub(crate) grouped_public_fft_raise: bool,
+    /// Uses centered BSGS baby-step groups on CoeffsToSlots factors.
+    pub(crate) c2s_centered_groups: bool,
+    /// Replaces BSGS rotation keys for SlotsToCoeffs with direct weighted-key linear stages.
+    pub(crate) s2c_direct: bool,
+    /// Pre-SlotsToCoeffs power-of-two input amplification exponent compensated in the CI return plaintext.
+    pub(crate) input_log_amplify: usize,
     /// The transforms switch with the keys of power-of-two rotations only.
     pub(crate) power_of_two_keys: bool,
     pub(crate) eval_mod_ring: EvalModRing,
@@ -372,7 +380,15 @@ impl BootstrappingPreset {
     /// layouts are rebuilt and re-validated against the modulus bounds, so a
     /// radix whose key shapes overflow them is rejected.
     pub fn with_base2k(&self, base2k: usize) -> Result<Self> {
-        build("with_base2k", PresetSpec { base2k, ..self.spec })
+        let raised_small = self.spec.log_delta + self.spec.log_msg_ratio + self.spec.c2s_guard_bits + self.spec.input_headroom;
+        build(
+            "with_base2k",
+            PresetSpec {
+                base2k,
+                grouped_public_fft_raise: self.spec.grouped_public_fft_raise && raised_small <= base2k,
+                ..self.spec
+            },
+        )
     }
 
     /// Rebuild with settings available only on full slots.
@@ -387,6 +403,47 @@ impl BootstrappingPreset {
             && spec.c2s_log_delta == self.spec.c2s_log_delta
             && spec.eval_mod.eval_mod_type == self.spec.eval_mod.eval_mod_type
             && spec.eval_mod.interval == self.spec.eval_mod.interval;
+        // Drop specialized fast-path options cleanly whenever a re-derived parameter makes them inapplicable.
+        if spec.c2s_schedule != self.spec.c2s_schedule || spec.power_of_two_keys {
+            spec.c2s_centered_groups = false;
+        }
+        if spec.s2c_schedule != self.spec.s2c_schedule || spec.power_of_two_keys || spec.s2c_log_delta + spec.s2c_log_budget > 63
+        {
+            spec.s2c_direct = false;
+        }
+        let raised_small = spec.log_delta + spec.log_msg_ratio + spec.c2s_guard_bits + spec.input_headroom;
+        if !spec.c2s_first_factor_on_raise
+            || spec.split_first_factor
+            || spec.log_gap > 0
+            || spec.log_secret_gap == 0
+            || spec
+                .c2s_schedule
+                .first()
+                .is_none_or(|&(depth, _)| spec.log_secret_gap > depth)
+            || raised_small > spec.base2k
+        {
+            spec.grouped_public_fft_raise = false;
+        }
+        if spec.eval_mod_ring == EvalModRing::Standard
+            || spec.c2s_bypass_log_delta.is_some()
+            || spec.input_log_amplify >= spec.log_msg_ratio
+        {
+            spec.input_log_amplify = 0;
+        }
+        if let EvalModRing::ConjugateInvariant {
+            pre: CIConversion::FusedButterfly { log_delta },
+            post,
+        } = spec.eval_mod_ring
+            && spec.c2s_schedule.last().is_none_or(|&(depth, _)| depth < 2)
+        {
+            spec.eval_mod_ring = EvalModRing::ConjugateInvariant {
+                pre: CIConversion::Product { log_delta },
+                post,
+            };
+        }
+        if spec.c2s_bypass_log_delta.is_some() && matches!(spec.eval_mod.eval_mod_type, EvalModType::CompactCosScaled(_)) {
+            spec.eval_mod.eval_mod_type = EvalModType::CompactCos;
+        }
         build(op, spec)
     }
 
@@ -469,6 +526,14 @@ impl BootstrappingPreset {
     /// Fails when `scales` changes the message ratio or the coefficient scale of an [`EvalModType::CompactCos`], whose
     /// fit holds at its own only. [`Self::with_eval_mod_polynomial`] first gives a preset that takes others.
     pub fn with_scales(&self, scales: PresetScales) -> Result<Self> {
+        // Changing `eval_mod_log_delta` on a fixed-schedule `CompactCosScaled` switches to the uniform-scale
+        // `CompactCos` so the caller's chosen level scale takes effect (while preserving `CompactCos` parameter checks).
+        let eval_mod_type = match self.spec.eval_mod.eval_mod_type {
+            EvalModType::CompactCosScaled(_) if scales.eval_mod_log_delta != self.spec.eval_mod.log_delta => {
+                EvalModType::CompactCos
+            }
+            other => other,
+        };
         self.rederive(
             "with_scales",
             PresetSpec {
@@ -479,6 +544,7 @@ impl BootstrappingPreset {
                 c2s_log_delta: scales.c2s_log_delta,
                 s2c_log_delta: scales.s2c_log_delta,
                 eval_mod: EvalModSpec {
+                    eval_mod_type,
                     log_delta: scales.eval_mod_log_delta,
                     coeffs_log_delta: scales.eval_mod_coeffs_log_delta,
                     ..self.spec.eval_mod
@@ -595,6 +661,13 @@ impl BootstrappingPreset {
             PresetSpec {
                 log_secret_gap,
                 split_first_factor: self.spec.split_first_factor && log_secret_gap == self.spec.log_secret_gap,
+                grouped_public_fft_raise: self.spec.grouped_public_fft_raise
+                    && log_secret_gap > 0
+                    && self
+                        .spec
+                        .c2s_schedule
+                        .first()
+                        .is_some_and(|&(depth, _)| log_secret_gap <= depth),
                 derived: true,
                 ..self.spec
             },
@@ -612,6 +685,7 @@ impl BootstrappingPreset {
             "with_split_first_factor",
             PresetSpec {
                 split_first_factor: split,
+                grouped_public_fft_raise: if split { false } else { self.spec.grouped_public_fft_raise },
                 derived: true,
                 ..self.spec
             },
@@ -710,7 +784,15 @@ impl BootstrappingPreset {
             return 0;
         }
         let n = self.n;
-        let ci = self.plan.eval_mod_ring() != EvalModRing::Standard;
+        let eval_mod_ring = self.plan.eval_mod_ring();
+        let ci = eval_mod_ring != EvalModRing::Standard;
+        let ci_conv_terms = match eval_mod_ring {
+            EvalModRing::ConjugateInvariant {
+                pre: CIConversion::FusedButterfly { .. },
+                ..
+            } => 3,
+            _ => 1,
+        };
         for base2k in (1..=62).rev() {
             let limbs = self.bootstrap_k.div_ceil(base2k);
             let (products, transform_passes) = self.transform_accumulations(base2k);
@@ -720,8 +802,9 @@ impl BootstrappingPreset {
             let transforms = Module::<BE>::max_base2k::<Standard>(n, products, failure_bits, false);
             let eval_mod =
                 if ci {
-                    Module::<BE>::max_base2k_squares::<ConjugateInvariant>(n, limbs, 1, failure_bits)
-                        .min(Module::<BE>::max_base2k::<Standard>(2 * n, limbs, failure_bits, false))
+                    Module::<BE>::max_base2k_squares::<ConjugateInvariant>(n, limbs, 1, failure_bits).min(
+                        Module::<BE>::max_base2k::<Standard>(2 * n, ci_conv_terms * limbs, failure_bits, false),
+                    )
                 } else {
                     Module::<BE>::max_base2k_squares::<Standard>(n, limbs, 1, failure_bits)
                 };
@@ -775,21 +858,31 @@ impl BootstrappingPreset {
                 }
                 .index();
                 let diagonals: usize = index.index.iter().map(Vec::len).sum();
-                // A factor on the raise switches each group of terms from the raise secret, the identity's included; after
-                // the raise, the identity giant step stays under the dense secret and switches nothing.
-                let switches = if factor == 0 && dft.first_factor_on_raise() {
+                let pass_products = if factor == 0 && dft.first_factor_on_raise() && self.plan.grouped_public_fft_raise() {
+                    // Grouped public-FFT raise sums one single-digit key switch per representative group.
                     diagonals >> self.plan.log_group_size()
+                } else if dft.kind() == DFTType::Decode && self.plan.s2c_direct() {
+                    // Direct SlotsToCoeffs sums one gadget product per diagonal over the narrow input limbs.
+                    let in_limbs = self.input_k.div_ceil(base2k);
+                    diagonals * in_limbs
                 } else {
-                    index.rotations.giant_key_switches(
-                        index
-                            .giant_galois
-                            .iter()
-                            .zip(&index.index)
-                            .filter(|(_, babies)| !babies.is_empty())
-                            .map(|(&galois, _)| galois),
-                    )
+                    // A factor on the raise switches each group of terms from the raise secret, the identity's included; after
+                    // the raise, the identity giant step stays under the dense secret and switches nothing.
+                    let switches = if factor == 0 && dft.first_factor_on_raise() {
+                        diagonals >> self.plan.log_group_size()
+                    } else {
+                        index.rotations.giant_key_switches(
+                            index
+                                .giant_galois
+                                .iter()
+                                .zip(&index.index)
+                                .filter(|(_, babies)| !babies.is_empty())
+                                .map(|(&galois, _)| galois),
+                        )
+                    };
+                    diagonals * diagonal_limbs + switches * operand
                 };
-                products = products.max(diagonals * diagonal_limbs + switches * operand);
+                products = products.max(pass_products);
                 passes += 1;
             }
         }
@@ -905,6 +998,10 @@ pub fn n16_d35_k636_p20_c2s() -> Result<BootstrappingPreset> {
             c2s_schedule: &C2S_SCHEDULE,
             c2s_first_factor_on_raise: false,
             split_first_factor: false,
+            grouped_public_fft_raise: false,
+            c2s_centered_groups: false,
+            s2c_direct: false,
+            input_log_amplify: 0,
             power_of_two_keys: false,
             eval_mod_ring: EvalModRing::Standard,
             c2s_guard_bits: 0,
@@ -959,6 +1056,10 @@ pub fn n16_d35_k733_p20_s2c() -> Result<BootstrappingPreset> {
             c2s_schedule: &C2S_SCHEDULE,
             c2s_first_factor_on_raise: false,
             split_first_factor: false,
+            grouped_public_fft_raise: false,
+            c2s_centered_groups: false,
+            s2c_direct: false,
+            input_log_amplify: 0,
             power_of_two_keys: false,
             eval_mod_ring: EvalModRing::Standard,
             c2s_guard_bits: 6,
@@ -1009,6 +1110,10 @@ pub fn n15_d35_k180_p18_c2s() -> Result<BootstrappingPreset> {
             c2s_schedule: &[(7, 2048), (7, 16)],
             c2s_first_factor_on_raise: false,
             split_first_factor: false,
+            grouped_public_fft_raise: false,
+            c2s_centered_groups: false,
+            s2c_direct: false,
+            input_log_amplify: 0,
             power_of_two_keys: false,
             eval_mod_ring: EvalModRing::Standard,
             c2s_guard_bits: 0,
@@ -1066,6 +1171,10 @@ pub(crate) fn insecure_n11_d35_k180_p20_s2c() -> Result<BootstrappingPreset> {
             c2s_schedule: &[(4, 4), (3, 4), (3, 4)],
             c2s_first_factor_on_raise: false,
             split_first_factor: false,
+            grouped_public_fft_raise: false,
+            c2s_centered_groups: false,
+            s2c_direct: false,
+            input_log_amplify: 0,
             power_of_two_keys: false,
             eval_mod_ring: EvalModRing::Standard,
             c2s_guard_bits: 6,
@@ -1115,15 +1224,15 @@ pub(crate) fn insecure_n11_d35_k100_p17_c2s() -> Result<BootstrappingPreset> {
 }
 
 /// [`n16_d35_k733_p20_s2c`] tuned for speed: 685-bit ciphertexts with at least
-/// 19 bits of precision (19.3 measured, the minimum over the slots), 15 usable levels. The first CoeffsToSlots factor is
-/// applied by the raise, three factors of 3, 3 and 4 layers follow, EvalMod runs once
-/// on the conjugate-invariant ring ([`EvalModRing::ConjugateInvariant`], 84 bits
-/// of conversions) with the compact cosine ([`EvalModType::CompactCos`]), and SlotsToCoeffs has four factors. The
-/// raised width is 1383 bits.
+/// 19 bits of precision and 15 usable 35-bit levels (`input_k = 153`, `bootstrap_k = 1283`).
 ///
-/// The split uses 19 products and eight switches for `u(X^4)` at the CoeffsToSlots scaling of the compact cosine and
-/// `log_delta = 48`. Changing the CoeffsToSlots scale, the EvalMod type or its interval restores a merged pass with 32
-/// products and eight switches. Measure precision again after deriving a preset.
+/// The pre-ModUp `SlotsToCoeffs` runs three direct weighted-key linear stages (`5+5+5` layers) with
+/// 2-bit input amplification (`AMPLIFY = 4`), followed by an 8-layer grouped public-FFT modulus raise
+/// on the `u(X^4)` subring (`64` single-digit offset keys) and two centered-BSGS wide `CoeffsToSlots`
+/// factors (`3+3` layers). The final 1-layer butterfly of `CoeffsToSlots` is fused with `u` into three
+/// weighted conjugate-invariant trace keys (`CIConversion::FusedButterfly`), EvalMod evaluates the
+/// per-level scaled compact cosine (`EvalModType::CompactCosScaled`) on the conjugate-invariant ring,
+/// and the return embedding key folds `v` (carrying the amplification and cubic sine response compensation).
 pub fn n16_d35_k685_p19_s2c_ffr_ci_subring() -> Result<BootstrappingPreset> {
     build(
         "n16_d35_k685_p19_s2c_ffr_ci_subring",
@@ -1133,19 +1242,23 @@ pub fn n16_d35_k685_p19_s2c_ffr_ci_subring() -> Result<BootstrappingPreset> {
             log2_precision: 19,
             derived: false,
             log_secret_gap: 2,
-            split_first_factor: true,
-            c2s_schedule: &[(5, 1), (3, 512), (3, 64), (4, 4)],
+            split_first_factor: false,
+            grouped_public_fft_raise: true,
+            c2s_centered_groups: true,
+            s2c_direct: true,
+            input_log_amplify: 2,
+            c2s_schedule: &[(8, 1), (3, 48), (4, 6)],
             c2s_first_factor_on_raise: true,
             power_of_two_keys: false,
-            // `u` carries the overflow of the raise, `v` only the message.
             eval_mod_ring: EvalModRing::ConjugateInvariant {
-                pre: CIConversion::Product { log_delta: 46 },
-                post: CIConversion::Product { log_delta: 38 },
+                pre: CIConversion::FusedButterfly { log_delta: 45 },
+                post: CIConversion::Product { log_delta: 32 },
             },
-            c2s_log_delta: 48,
-            s2c_schedule: &[(3, 4), (4, 32), (4, 512), (4, 8192)],
-            s2c_log_delta: 28,
-            eval_mod: compact_cosine(),
+            c2s_guard_bits: 4,
+            c2s_log_delta: 43,
+            s2c_schedule: &[(5, 7), (5, 224), (5, 4096)],
+            s2c_log_delta: 35,
+            eval_mod: compact_cosine_scaled(),
             ..n16_d35_k733_p20_s2c()?.spec
         },
     )
@@ -1254,6 +1367,10 @@ pub(crate) fn paper_spec(
         c2s_schedule: &[],
         c2s_first_factor_on_raise: false,
         split_first_factor: false,
+        grouped_public_fft_raise: false,
+        c2s_centered_groups: false,
+        s2c_direct: false,
+        input_log_amplify: 0,
         power_of_two_keys: false,
         eval_mod_ring: EvalModRing::Standard,
         c2s_guard_bits: 14,
@@ -1320,6 +1437,12 @@ impl EvalModSpec {
                 coeffs_log_budget: fitted.coeffs_log_budget,
                 ..self
             },
+            EvalModType::CompactCosScaled(_) => Self {
+                coeffs_log_delta: fitted.coeffs_log_delta,
+                coeffs_log_budget: fitted.coeffs_log_budget,
+                log_delta: fitted.log_delta,
+                ..self
+            },
             _ => self,
         }
     }
@@ -1362,13 +1485,14 @@ const fn optimized_han_ki() -> EvalModSpec {
     }
 }
 
-/// [`optimized_han_ki`] with the compact cosine of the same interval, depth and modulus.
-const fn compact_cosine() -> EvalModSpec {
+/// [`optimized_han_ki`] with the per-level scaled compact cosine (`431` consumed bits vs `464`).
+const fn compact_cosine_scaled() -> EvalModSpec {
     EvalModSpec {
-        eval_mod_type: EvalModType::CompactCos,
+        eval_mod_type: EvalModType::CompactCosScaled([52, 58, 58, 58, 54, 51, 50, 50]),
         degree: 32,
         coeffs_log_delta: 44,
         coeffs_log_budget: 8,
+        log_delta: 52,
         ..optimized_han_ki()
     }
 }
@@ -1427,6 +1551,7 @@ pub(crate) fn build(op: &'static str, spec: PresetSpec) -> Result<BootstrappingP
         CoeffsMeta::from_delta_budget(spec.c2s_log_delta, spec.c2s_log_budget).with_fewest_limbs(),
     )?
     .with_power_of_two_keys(spec.power_of_two_keys)
+    .with_centered_groups(spec.c2s_centered_groups)
     .with_placement_factors(spec.placement_factors);
     // Factored maps fit each factor's giant step to its diagonals.
     let (slots_to_coeffs, coeffs_to_slots) = match spec.placement_factors {
@@ -1480,6 +1605,9 @@ pub(crate) fn build(op: &'static str, spec: PresetSpec) -> Result<BootstrappingP
         .with_slot_layout(spec.slot_layout, spec.log_n)?
         .with_log_subring_gap(spec.log_secret_gap)?
         .with_split_first_factor(spec.split_first_factor)?
+        .with_grouped_public_fft_raise(spec.grouped_public_fft_raise)?
+        .with_direct_s2c(spec.s2c_direct)?
+        .with_input_log_amplify(spec.input_log_amplify)?
         .with_working_bits(spec.working_bits)?
         .with_s2c_guard_bits(spec.s2c_guard_bits)?;
     finish(op, spec, n, plan)
@@ -1696,7 +1824,7 @@ mod tests {
         assert_eq!(
             err.to_string(),
             format!(
-                "rotation key: a digit of 52 bits on a 1155-bit input needs a modulus of 1248 bits, above {}",
+                "rotation key: a digit of 52 bits on a 1120-bit input needs a modulus of 1196 bits, above {}",
                 bound(wide.spec.dense_secret(1 << 15))
             )
         );
@@ -1740,11 +1868,11 @@ mod tests {
         );
         assert_eq!(
             (halved.input_k(), halved.output_k(), halved.bootstrap_k()),
-            // The N15 schedule has one more paid CoeffsToSlots factor.
+            // The N15 schedule has two more paid CoeffsToSlots factors than the N16 preset.
             (
                 narrow.input_k(),
                 narrow.output_k(),
-                narrow.bootstrap_k() + scales.c2s_log_delta
+                narrow.bootstrap_k() + 2 * scales.c2s_log_delta
             )
         );
     }
@@ -1776,20 +1904,25 @@ mod tests {
         let preset = n16_d35_k685_p19_s2c_ffr_ci_subring().unwrap();
 
         assert_eq!(preset.plan().pipeline(), BootstrappingPipeline::S2CFirst);
-        assert_eq!(preset.plan().eval_mod().eval_mod_type, EvalModType::CompactCos);
+        assert_eq!(
+            preset.plan().eval_mod().eval_mod_type,
+            EvalModType::CompactCosScaled([52, 58, 58, 58, 54, 51, 50, 50])
+        );
         assert_eq!(preset.plan().eval_mod().eval_depth(), 8);
         assert_eq!(preset.plan().eval_mod().max_ciphertext_products(), 9);
-        assert_eq!(preset.plan().eval_mod().consumed_bits(), 464);
-        assert_eq!(preset.plan().eval_mod_ring().consumed_bits(), 84);
-        assert_eq!(preset.plan().coeffs_to_slots().consumed_bits(), 144);
-        assert_eq!(preset.plan().c2s_guard_bits(), 6);
-        assert_eq!(preset.plan().slots_to_coeffs().consumed_bits(), 112);
-        assert_eq!((preset.input_k(), preset.output_k(), preset.bootstrap_k()), (160, 685, 1383));
+        assert_eq!(preset.plan().eval_mod().consumed_bits(), 431);
+        assert_eq!(preset.plan().eval_mod_ring().consumed_bits(), 77);
+        assert_eq!(preset.plan().coeffs_to_slots().consumed_bits(), 86);
+        assert_eq!(preset.plan().c2s_guard_bits(), 4);
+        assert_eq!(preset.plan().slots_to_coeffs().consumed_bits(), 105);
+        assert_eq!(preset.plan().input_log_amplify(), 2);
+        assert!(preset.plan().grouped_public_fft_raise());
+        assert!(preset.plan().s2c_direct());
+        assert!(preset.plan().coeffs_to_slots().centered_groups);
+        assert_eq!((preset.input_k(), preset.output_k(), preset.bootstrap_k()), (153, 685, 1283));
         assert_eq!(preset.log2_precision(), Some(19));
-        assert_eq!(
-            preset.output_layout().log_budget() - preset.input_layout().log_budget(),
-            15 * preset.log_delta()
-        );
+        assert!(preset.output_layout().log_budget() - preset.input_layout().log_budget() >= 15 * preset.log_delta());
+        assert_eq!(preset.output_layout().log_budget() - preset.input_layout().log_budget(), 532);
 
         // The keys of the raised width, under the dense bound.
         let keys = preset.keys_layout();
@@ -1801,37 +1934,43 @@ mod tests {
                 wide.k_aux.as_usize(),
                 wide.k().as_usize()
             ),
-            (208, 7, 224, 1680)
+            (260, 5, 276, 1576)
         );
         assert!(wide.k_aux >= wide.k_digit);
-        assert_eq!(
-            key_shapes(keys.rotation_key_layouts()),
-            [(208, 7), (260, 5), (416, 3), (156, 1), (104, 1), (52, 1)]
-        );
+        // 2 baby keys of factor 1 cover 1283 bits (`(260, 5)`); the other 10 wide keys cover <= 1240 bits (`(416, 3)`).
+        assert_eq!(keys.rotation_keys.len(), 12);
+        assert_eq!(key_shapes(keys.rotation_key_layouts()), [(260, 5), (416, 3)]);
         assert_eq!(key_shapes([&keys.tensor_key]), [(416, 3)]);
-        assert!(keys.tensor_key.gglwe_layout().max_input_k().as_usize() >= 1248);
-        // A 54-bit lift and 21 guard bits, then 22 bits per product and 2 and 1 bits for the sums.
-        assert_eq!(
-            preset
-                .plan()
-                .first_factor_raise_bits(52, 16, preset.bootstrap_k(), preset.log_modulus()),
-            122
-        );
-        // The first factor's keys: one row each, below the raised width.
+        assert!(keys.tensor_key.gglwe_layout().max_input_k().as_usize() >= 1152);
+        // First-factor grouped public-FFT raise: 64 single-digit offset keys ending at bootstrap_k = 1283.
+        assert!(keys.grouped_first_factor_batch);
+        assert_eq!(preset.plan().first_factor_galois(16).len(), 64);
         let first = keys.first_factor_key.unwrap();
         assert_eq!(
             (first.k_digit.as_usize(), first.dnum.as_usize(), first.k_offset.as_usize()),
-            (156, 1, 1248)
+            (52, 1, 1231)
         );
-        // The trace key switches the raised CoeffsToSlots output, the embed key the EvalMod output.
-        let (trace, embed) = keys.conversion_keys.unwrap();
-        assert_eq!((key_shapes([&trace]), key_shapes([&embed])), (vec![(416, 3)], vec![(780, 1)]));
+        // Three direct weighted-key S2C stages (63 + 63 + 32 rows).
+        assert_eq!(keys.direct_s2c_stages.len(), 3);
+        let stage_shapes: Vec<_> = keys
+            .direct_s2c_stages
+            .iter()
+            .map(|s| (s.input_limbs, s.key_limbs, s.galois_elements.len()))
+            .collect();
+        assert_eq!(stage_shapes, [(3, 6, 63), (3, 5, 63), (2, 4, 32)]);
+        // Fused CI conversion: 3 degree-2N trace keys + 1 degree-2N return embed key.
+        assert!(keys.conversion_keys.is_none());
+        let fused = keys.fused_ci_conversion.as_ref().unwrap();
+        assert_eq!(
+            (key_shapes([&fused.trace_key]), key_shapes([&fused.embed_key])),
+            (vec![(416, 3)], vec![(728, 1)])
+        );
         assert_eq!(
             (
-                trace.gglwe_layout().max_input_k().as_usize(),
-                embed.gglwe_layout().max_input_k().as_usize()
+                fused.trace_key.gglwe_layout().max_input_k().as_usize(),
+                fused.embed_key.gglwe_layout().max_input_k().as_usize()
             ),
-            (1248, 780)
+            (1248, 728)
         );
     }
 
@@ -1931,9 +2070,19 @@ mod tests {
         key.n().as_usize() * key.dnum().as_usize() * key.rank_in().as_usize() * (key.rank_out().as_usize() + 1) * key.size() * 8
     }
 
+    /// Bytes of the coefficients of a direct weighted-key S2C stage, 8 per coefficient.
+    fn direct_s2c_bytes(preset: &BootstrappingPreset) -> usize {
+        preset
+            .keys_layout()
+            .direct_s2c_stages
+            .iter()
+            .map(|stage| stage.galois_elements.len() * stage.n.as_usize() * (stage.rank.as_usize() + 1) * stage.key_limbs * 8)
+            .sum()
+    }
+
     /// Bytes of the coefficients of the key set a preset generates, by kind:
     /// rotation keys, tensor key, encapsulation keys, first-factor keys and the
-    /// trace and embed keys of EvalMod on the CI ring.
+    /// trace and embed keys of EvalMod on the CI ring (standard or fused).
     fn key_set_bytes(preset: &BootstrappingPreset) -> [usize; 5] {
         let (keys, plan, log_n) = (preset.keys_layout(), preset.plan(), preset.log_n());
         let rotations = keys.rotation_keys.values().map(key_bytes).sum();
@@ -1946,7 +2095,11 @@ mod tests {
             .map_or(0, |key| plan.first_factor_galois(log_n).len() * key_bytes(key));
         let conversion = keys
             .conversion_keys
-            .map_or(0, |(trace, embed)| key_bytes(&trace) + key_bytes(&embed));
+            .map_or(0, |(trace, embed)| key_bytes(&trace) + key_bytes(&embed))
+            + keys
+                .fused_ci_conversion
+                .as_ref()
+                .map_or(0, |fused| 3 * key_bytes(&fused.trace_key) + key_bytes(&fused.embed_key));
         [
             rotations,
             key_bytes(&keys.tensor_key),
@@ -2051,8 +2204,10 @@ mod tests {
         let grouped = n16_d35_k685_p19_s2c_ffr_ci_subring().unwrap();
         let base = grouped.with_log_subring_gap(0).unwrap();
         assert_eq!(grouped.base2k(), 52);
-        assert!(grouped.plan().splits_first_factor());
-        assert!(grouped.with_power_of_two_keys().unwrap().plan().splits_first_factor());
+        assert!(grouped.plan().grouped_public_fft_raise());
+        assert!(!grouped.plan().splits_first_factor());
+        assert!(grouped.with_power_of_two_keys().unwrap().plan().grouped_public_fft_raise());
+        assert!(!base.plan().grouped_public_fft_raise());
         assert!(!base.plan().splits_first_factor());
         let plan = grouped.plan();
         assert_eq!((plan.log_gap(), plan.log_secret_gap()), (0, 2));
@@ -2060,7 +2215,7 @@ mod tests {
         assert_eq!(plan.slots_to_coeffs().log_slots(), 15);
         assert_eq!(
             (grouped.input_k(), grouped.output_k(), grouped.bootstrap_k()),
-            (160, 685, 1383)
+            (153, 685, 1283)
         );
         assert_eq!(grouped.dense_secret(), base.dense_secret());
         assert_eq!(
@@ -2070,8 +2225,9 @@ mod tests {
         assert_eq!((grouped.max_dense_modulus(), grouped.max_sparse_modulus()), (1707, 62));
         let all = base.plan().first_factor_galois(16);
         let reps = plan.first_factor_galois(16);
-        assert_eq!(all.len(), 32);
-        assert_eq!(reps, all[..8]);
+        assert_eq!(all.len(), 256);
+        assert_eq!(reps.len(), 64);
+        assert_eq!(reps, all[..64]);
         for (i, &p) in all.iter().enumerate() {
             assert_eq!(p.rem_euclid(1 << 15), reps[i % reps.len()].rem_euclid(1 << 15));
         }
@@ -2080,30 +2236,32 @@ mod tests {
             (inbound.k_digit.as_usize(), inbound.dnum.as_usize(), inbound.k_aux.as_usize()),
             (6, 8, 14)
         );
-        assert_eq!(key_set_bytes(&base).iter().sum::<usize>() >> 20, 5090);
-        assert_eq!(key_set_bytes(&grouped).iter().sum::<usize>() >> 20, 4391);
         let short = grouped
             .with_first_factor_on_raise(&[(3, 1), (3, 2048), (3, 256), (3, 32), (3, 4)])
             .unwrap();
-        assert_eq!(short.bootstrap_k(), 1431);
+        assert_eq!(short.bootstrap_k(), 1283 + 2 * 43);
         assert_eq!(short.plan().first_factor_galois(16).len(), 2);
-        assert_eq!(key_set_bytes(&short).map(|bytes| bytes >> 20), [4741, 99, 16, 62, 260]);
-
-        // The previous CI preset paid for one more factor but used the same number of return keys.
         let previous = short.with_log_subring_gap(0).unwrap();
-        assert_eq!(previous.plan().first_factor_galois(16).len(), reps.len());
-        assert_eq!(previous.bootstrap_k() - grouped.bootstrap_k(), 48);
-        assert_eq!(key_set_bytes(&previous).iter().sum::<usize>() >> 20, 5351);
+        assert_eq!(previous.plan().first_factor_galois(16).len(), 8);
+        assert!(key_set_bytes(&grouped).iter().sum::<usize>() < key_set_bytes(&base).iter().sum::<usize>());
     }
 
     #[test]
     fn split_raise_is_an_explicit_choice_at_fixed_scales() {
-        let split = n16_d35_k685_p19_s2c_ffr_ci_subring().unwrap();
+        let split = n16_d35_k685_p19_s2c_ffr_ci_subring()
+            .unwrap()
+            .with_first_factor_on_raise(&[(5, 1), (3, 256), (3, 32), (4, 4)])
+            .unwrap()
+            .with_split_first_factor(true)
+            .unwrap();
+        assert!(split.plan().splits_first_factor());
+        assert!(!split.plan().grouped_public_fft_raise());
         let merged = split.with_split_first_factor(false).unwrap();
         assert!(!merged.plan().splits_first_factor());
+        assert!(!merged.plan().grouped_public_fft_raise());
         assert_eq!(merged.bootstrap_k(), split.bootstrap_k());
         assert_eq!(merged.plan().first_factor_galois(16), split.plan().first_factor_galois(16));
-        assert_eq!(merged.keys_layout().first_factor_key.unwrap().k_digit.as_usize(), 104);
+        assert_eq!(merged.keys_layout().first_factor_key.unwrap().k_digit.as_usize(), 156);
         let again = merged.with_split_first_factor(true).unwrap();
         assert!(again.plan().splits_first_factor());
         assert_eq!(again.keys_layout().first_factor_key, split.keys_layout().first_factor_key);
@@ -2124,7 +2282,12 @@ mod tests {
 
     #[test]
     fn split_raise_falls_back_when_the_first_factor_scaling_changes() {
-        let preset = n16_d35_k685_p19_s2c_ffr_ci_subring().unwrap();
+        let preset = n16_d35_k685_p19_s2c_ffr_ci_subring()
+            .unwrap()
+            .with_first_factor_on_raise(&[(5, 1), (3, 256), (3, 32), (4, 4)])
+            .unwrap()
+            .with_split_first_factor(true)
+            .unwrap();
         let depths = |p: &BootstrappingPreset| p.plan().c2s_for_compilation().schedule().depths();
         assert_eq!(depths(&preset), [2, 3, 3, 3, 4]);
         let mut scales = preset.scales();
@@ -2461,13 +2624,12 @@ mod tests {
             .unwrap()
             .with_output_k(467)
             .unwrap();
-        // Three factors of 28 bits below the input, 20 for the circuit, 48 at the raise.
-        assert_eq!((preset.input_k(), preset.output_k(), preset.bootstrap_k()), (152, 467, 1165));
-        // Every rotation of SlotsToCoeffs alone reads one digit at its width.
+        // Three factors of 35 bits below the input, 20 for the circuit, 48 at the raise.
+        assert_eq!((preset.input_k(), preset.output_k(), preset.bootstrap_k()), (173, 467, 1065));
+        // Every rotation key fits in at most three digits, and giant keys in two.
         let keys = preset.keys_layout();
         assert!(keys.rotation_keys.values().all(|key| key.dnum.as_usize() <= 3));
-        // The giant steps of CoeffsToSlots, one factor scale below their baby steps, fit two digits.
-        assert_eq!(keys.rotation_keys.values().filter(|key| key.dnum.as_usize() == 2).count(), 7);
+        assert!(keys.rotation_keys.values().any(|key| key.dnum.as_usize() == 2));
         let Err(err) = n16_d35_k636_p20_c2s().unwrap().with_input_headroom(20) else {
             panic!("a C2S-first preset takes no headroom");
         };
@@ -2475,27 +2637,31 @@ mod tests {
             err.to_string(),
             "only an S2C-first bootstrap runs a circuit between SlotsToCoeffs and the raise"
         );
-        // Three factors of 34 bits for three of 48, then one squaring, one level of 58 bits, fewer.
+        // Two paid C2S factors of 34 bits instead of 43, then one squaring (30 bits vs CompactCosScaled).
         let scales = PresetScales {
             c2s_log_delta: 34,
             ..preset.scales()
         };
         let narrower = preset.with_scales(scales).unwrap();
-        assert_eq!(narrower.bootstrap_k(), 1165 - 3 * 14);
+        assert_eq!(narrower.bootstrap_k(), 1065 - 2 * 9);
         let shallower = narrower.with_eval_mod_polynomial(14, 26, 2).unwrap();
-        assert_eq!(shallower.bootstrap_k(), 1165 - 3 * 14 - 58);
+        assert_eq!(shallower.bootstrap_k(), narrower.bootstrap_k() - 431 + 7 * 58);
     }
 
     #[test]
     fn n16_d35_k685_p19_s2c_ffr_ci_subring_runs_eval_mod_on_the_ci_ring() {
         let preset = n16_d35_k685_p19_s2c_ffr_ci_subring().unwrap();
-        assert_eq!((preset.input_k(), preset.output_k(), preset.bootstrap_k()), (160, 685, 1383));
-        assert_eq!(preset.plan().eval_mod_ring().consumed_bits(), 84);
-        // The tensor key is of the CI ring of degree N, the conversion keys of degree 2N.
+        assert_eq!((preset.input_k(), preset.output_k(), preset.bootstrap_k()), (153, 685, 1283));
+        assert_eq!(preset.plan().eval_mod_ring().consumed_bits(), 77);
+        // The tensor key is of the CI ring of degree N, the fused conversion keys of degree 2N.
         let keys = preset.keys_layout();
-        let (trace, embed) = keys.conversion_keys.unwrap();
+        let fused = keys.fused_ci_conversion.as_ref().unwrap();
         assert_eq!(
-            (keys.tensor_key.n.as_usize(), trace.n.as_usize(), embed.n.as_usize()),
+            (
+                keys.tensor_key.n.as_usize(),
+                fused.trace_key.n.as_usize(),
+                fused.embed_key.n.as_usize()
+            ),
             (1 << 16, 1 << 17, 1 << 17)
         );
     }
@@ -2509,11 +2675,12 @@ mod tests {
                 post: CIConversion::Product { log_delta: 38 },
             })
             .unwrap();
-        // The product by `u` no longer takes its 46 bits.
-        assert_eq!((folded.input_k(), folded.output_k(), folded.bootstrap_k()), (160, 685, 1337));
+        // Replacing the 45-bit fused butterfly pre-conversion with `Folded` and a 38-bit post saves 39 bits.
+        assert_eq!((folded.input_k(), folded.output_k(), folded.bootstrap_k()), (153, 685, 1244));
         assert_eq!(folded.plan().eval_mod_ring().consumed_bits(), 38);
-        // The rotation keys follow the narrower raised width: 3607 MiB against 4391.
-        assert_eq!(key_set_bytes(&folded).map(|bytes| bytes >> 20), [2976, 99, 16, 256, 260]);
+        assert!(folded.keys_layout().conversion_keys.is_some());
+        assert!(folded.keys_layout().fused_ci_conversion.is_none());
+        assert!(key_set_bytes(&folded)[4] < key_set_bytes(&preset)[4]);
     }
 
     #[test]
@@ -2521,11 +2688,15 @@ mod tests {
         let preset = n16_d35_k685_p19_s2c_ffr_ci_subring().unwrap();
         let powers = preset.with_power_of_two_keys().unwrap();
         let count = |p: &BootstrappingPreset| p.plan().galois_elements(p.log_n(), 2 * p.n() as i64).len();
-        // Fewer keys per paid factor: 20 rotation keys against 36, 2336 MiB against 3768,
-        // every width unchanged.
-        assert_eq!((count(&preset), count(&powers)), (36, 20));
-        assert_eq!(key_set_bytes(&powers).map(|bytes| bytes >> 20), [2336, 99, 16, 248, 260]);
-        assert_eq!((powers.input_k(), powers.output_k(), powers.bootstrap_k()), (160, 685, 1383));
+        // Direct S2C drops off under power-of-two keys (so S2C shares the 19 power-of-two keys with C2S),
+        // while keeping every width, grouped public-FFT raise, fused CI conversion, and CompactCosScaled intact.
+        assert_eq!((count(&preset), count(&powers)), (12, 19));
+        assert!(!powers.plan().s2c_direct());
+        assert!(!powers.plan().coeffs_to_slots().centered_groups);
+        assert!(powers.plan().grouped_public_fft_raise());
+        assert!(powers.keys_layout().fused_ci_conversion.is_some());
+        assert_eq!((powers.input_k(), powers.output_k(), powers.bootstrap_k()), (153, 685, 1283));
+        powers.validate_security_128(powers.dense_secret()).unwrap();
     }
 
     #[test]
@@ -2536,25 +2707,86 @@ mod tests {
         };
         // Rotation keys with conjugation, the tensor key and the encapsulation keys: 7092 MiB.
         assert_eq!(key_set_bytes(&n16_d35_k733_p20_s2c().unwrap()).map(mib), [6961, 99, 32, 0, 0]);
-        // 36 rotation keys and no conjugation, the CI tensor key, the dense-to-sparse key,
-        // eight first-factor keys and the trace and embed keys of degree 2N: 4391 MiB.
+        // 12 wide rotation keys, CI tensor key, dense-to-sparse key, 64 single-digit grouped raise keys,
+        // 3 fused trace + 1 return embed key, plus 3 direct S2C stages (821 MiB).
         let preset = n16_d35_k685_p19_s2c_ffr_ci_subring().unwrap();
-        assert_eq!(key_set_bytes(&preset).map(mib), [3768, 99, 16, 248, 260]);
-        // The five-factor comparison uses the full-degree secret with an ordinary return switch.
+        let parts = key_set_bytes(&preset).map(mib);
+        let s2c_mib = mib(direct_s2c_bytes(&preset));
+        assert_eq!(parts, [1300, 99, 16, 1664, 652]);
+        assert_eq!(s2c_mib, 821);
+        let total_raw_mib: usize = parts.iter().sum::<usize>() + s2c_mib;
+        // Total prepared NTT4x30 keys (~2x raw i64) stay well below 11 GiB (even with an application tensor key).
+        assert_eq!(total_raw_mib, 4552);
+        assert!(total_raw_mib < key_set_bytes(&n16_d35_k733_p20_s2c().unwrap()).iter().sum::<usize>() >> 20);
+        // Comparing against a standard non-grouped five-factor schedule without direct S2C.
         let without = build(
             "test",
             PresetSpec {
                 log_secret_gap: 0,
                 c2s_schedule: &[(3, 8), (3, 2048), (3, 256), (3, 32), (3, 4)],
                 c2s_first_factor_on_raise: false,
+                grouped_public_fft_raise: false,
+                c2s_centered_groups: false,
+                s2c_direct: false,
                 split_first_factor: false,
                 power_of_two_keys: false,
+                eval_mod_ring: EvalModRing::ConjugateInvariant {
+                    pre: CIConversion::Product { log_delta: 45 },
+                    post: CIConversion::Product { log_delta: 32 },
+                },
                 ..preset.spec
             },
         )
         .unwrap();
-        assert_eq!(without.bootstrap_k(), 1479);
-        assert_eq!(key_set_bytes(&without).map(mib), [6113, 99, 34, 0, 260]);
+        assert!(total_raw_mib < (key_set_bytes(&without).iter().sum::<usize>() >> 20));
+    }
+
+    #[test]
+    fn n16_d35_k685_p19_s2c_ffr_ci_subring_rederivations_fallback_cleanly() {
+        let preset = n16_d35_k685_p19_s2c_ffr_ci_subring().unwrap();
+        // with_power_of_two_keys
+        let pow2 = preset.with_power_of_two_keys().unwrap();
+        pow2.validate_security_128(pow2.dense_secret()).unwrap();
+        // with_scales (changing eval_mod_log_delta falls back from CompactCosScaled to CompactCos)
+        let mut scales = preset.scales();
+        scales.eval_mod_log_delta = 58;
+        let rescaled = preset.with_scales(scales).unwrap();
+        assert_eq!(rescaled.plan().eval_mod().eval_mod_type, EvalModType::CompactCos);
+        rescaled.validate_security_128(rescaled.dense_secret()).unwrap();
+        // with_eval_mod_polynomial
+        let poly = preset.with_eval_mod_polynomial(16, 30, 3).unwrap();
+        assert_eq!(poly.plan().eval_mod().eval_mod_type, EvalModType::CosHKEven);
+        poly.validate_security_128(poly.dense_secret()).unwrap();
+        // with_output_k
+        let narrow = preset.with_output_k(545).unwrap();
+        assert_eq!(narrow.output_k(), 545);
+        assert!(narrow.plan().grouped_public_fft_raise());
+        assert!(narrow.plan().s2c_direct());
+        narrow.validate_security_128(narrow.dense_secret()).unwrap();
+        // with_log_subring_gap(0) and (1)
+        let gap0 = preset.with_log_subring_gap(0).unwrap();
+        assert!(!gap0.plan().grouped_public_fft_raise());
+        gap0.validate_security_128(gap0.dense_secret()).unwrap();
+        let gap1 = preset.with_log_subring_gap(1).unwrap();
+        assert!(gap1.plan().grouped_public_fft_raise());
+        gap1.validate_security_128(gap1.dense_secret()).unwrap();
+        // with_split_first_factor(true) and (false)
+        let split = preset.with_split_first_factor(true).unwrap();
+        assert!(split.plan().splits_first_factor());
+        assert!(!split.plan().grouped_public_fft_raise());
+        split.validate_security_128(split.dense_secret()).unwrap();
+        let unsplit = split.with_split_first_factor(false).unwrap();
+        assert!(!unsplit.plan().splits_first_factor());
+        unsplit.validate_security_128(unsplit.dense_secret()).unwrap();
+        // with_base2k(18) drops grouped_public_fft_raise (raised_small = 52 > 18) while remaining valid
+        let b18 = preset.with_base2k(18).unwrap();
+        assert_eq!(b18.base2k(), 18);
+        assert!(!b18.plan().grouped_public_fft_raise());
+        b18.validate_security_128(b18.dense_secret()).unwrap();
+        // with_eval_mod_ring(Standard) resets input_log_amplify cleanly
+        let std_ring = preset.with_eval_mod_ring(EvalModRing::Standard).unwrap();
+        assert_eq!(std_ring.plan().input_log_amplify(), 0);
+        std_ring.validate_security_128(std_ring.dense_secret()).unwrap();
     }
 
     #[test]

@@ -17,9 +17,10 @@ mod run;
 
 #[allow(deprecated)]
 pub use context::BootstrappingContextUnprepared;
+pub(crate) use context::build_direct_s2c_diagonals;
 pub use context::{BootstrappingContext, BootstrappingContextPrepared};
-pub(crate) use eval_mod_ci::CIPreForm;
 pub use eval_mod_ci::{CIConversion, CIPrePrepared, EvalModCIPrepared, EvalModRing};
+pub(crate) use eval_mod_ci::{CIPreForm, ci_post_gain, encode_ci_fused_trace_diagonal, encode_ci_post_plaintext};
 pub use key_widths::BootstrappingKeyWidths;
 pub use masks::{CoeffsMaskPrepared, MaskedFactors, MergedS2CFactorPrepared};
 pub use plan::{BootstrappingPipeline, BootstrappingPlan, BootstrappingTechniques, EvalRoundPlus, SparseSecretEncapsulation};

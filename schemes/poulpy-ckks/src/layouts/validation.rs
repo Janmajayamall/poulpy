@@ -10,8 +10,9 @@ use anyhow::{Context, Result, ensure};
 use poulpy_core::{
     LinearTransformationPrepared,
     layouts::{
-        Base2K, GGLWEInfos, GGLWELayout, GLWEInfos, GLWELayout, GLWETensorKeyLayout, GLWEToBackendRef, GetAutomorphismKey,
-        GetTensorKey, IntPolyInfos, LWEInfos, LinearTransformation, TorusPrecision, galois_is_identity,
+        Base2K, GGLWEInfos, GGLWELayout, GLWECIWeightedEmbedPrepared, GLWECIWeightedTracePrepared, GLWEInfos, GLWELayout,
+        GLWETensorKeyLayout, GLWEToBackendRef, GetAutomorphismKey, GetTensorKey, IntPolyInfos, LWEInfos, LinearTransformation,
+        TorusPrecision, ci_weighted_acc_limbs, galois_at, galois_is_identity, galois_of_rotation,
         prepared::GGLWEPreparedToBackendRef,
     },
 };
@@ -728,16 +729,43 @@ where
     // EvalMod's product, wider on a replicated layout, looks its key up where it decomposes.
     let tensor_k = stages.eval_mod_product_k(res.k().as_usize(), a.log_delta());
     match ctx.eval_mod_ci() {
-        Some(_) => {
-            let (tensor_key, trace_key, embed_key) = check_eval_mod_on_ci(OP, module, a, keys)?;
-            check_key_widths(OP, res, a, ctx, keys, tensor_key, tensor_k, stages.eval_mod_bits())?;
-            let widths = ctx.stage_widths().conversions(res.k().as_usize()).unwrap_or_default();
-            check_conversion_key_widths(OP, trace_key, embed_key, widths)?;
+        Some(eval_mod_ci) => {
+            let ci_keys = check_eval_mod_on_ci(OP, module, a, eval_mod_ci.pre.is_fused_butterfly(), keys)?;
+            match ci_keys {
+                CIKeys::Standard {
+                    tensor_key,
+                    trace_key,
+                    embed_key,
+                } => {
+                    check_key_widths(OP, res, a, ctx, keys, tensor_key, tensor_k, stages.eval_mod_bits())?;
+                    let widths = ctx.stage_widths().conversions(res.k().as_usize()).unwrap_or_default();
+                    check_conversion_key_widths(OP, trace_key, embed_key, widths)?;
+                }
+                CIKeys::Fused {
+                    tensor_key,
+                    trace,
+                    embed,
+                } => {
+                    check_key_widths(OP, res, a, ctx, keys, tensor_key, tensor_k, stages.eval_mod_bits())?;
+                    let (wide_end, reduced) = ctx.stage_widths().conversions(res.k().as_usize()).unwrap_or_default();
+                    let traced = wide_end.saturating_sub(eval_mod_ci.pre_consumed_bits());
+                    let out_k = reduced.saturating_sub(eval_mod_ci.post.log_delta());
+                    let final_k = if ctx.coeffs_to_slots_bypass().is_some() {
+                        out_k
+                    } else {
+                        out_k.saturating_sub(ctx.c2s_guard_bits())
+                    };
+                    check_fused_ci_conversion_widths(OP, wide_end, traced, reduced, final_k, trace, embed)?;
+                }
+            }
         }
         None => {
             let tensor_key = required_tensor_key(OP, keys.tensor_key())?;
             check_key_widths(OP, res, a, ctx, keys, tensor_key, tensor_k, stages.eval_mod_bits())?;
         }
+    }
+    if ctx.s2c_direct() {
+        check_direct_s2c_stages(OP, a, ctx, keys)?;
     }
     ensure_eval_round_interval(&run)?;
     if let Some(keys_layout) = keys.keys_layout() {
@@ -951,6 +979,47 @@ where
     Src: CKKSCtBounds,
 {
     let (k_large, k_small) = (dst.k().as_usize(), src.k().as_usize());
+    if let Some(grouped) = plan.grouped_public_fft_plan() {
+        if let Some((dense_to_sparse, _)) = keys.encapsulation_keys() {
+            ensure_encapsulation_key_covers(op, src.k(), dense_to_sparse)?;
+        }
+        ensure_mod_up_widens(op, k_large, k_small, scale_up)?;
+        let Some(batch) = keys.first_factor_batch() else {
+            return Err(CKKSCompositionError::InvalidOperand {
+                op,
+                reason: "the keys hold no batched first-factor keys for the grouped public-FFT raise".into(),
+            }
+            .into());
+        };
+        let kl = batch.key_layout();
+        let base2k = dst.base2k().as_usize();
+        ckks_ensure_operand!(
+            op,
+            batch.num_keys() == grouped.num_rows(),
+            "first-factor batch has {} keys, grouped raise needs {}",
+            batch.num_keys(),
+            grouped.num_rows()
+        );
+        ckks_ensure_operand!(
+            op,
+            kl.n() == dst.n() && kl.base2k() == dst.base2k() && kl.dnum().as_usize() == 1 && kl.k_digit().as_usize() == base2k,
+            "first-factor batch key layout does not match the grouped raise"
+        );
+        ckks_ensure_operand!(
+            op,
+            kl.k_offset().as_usize() + base2k == k_large && k_large.div_ceil(base2k) <= kl.size(),
+            "first-factor batch key row offset {} + base2k {base2k} does not match dst.k ({k_large})",
+            kl.k_offset()
+        );
+        if let Some(layout) = keys.keys_layout() {
+            ckks_ensure_operand!(
+                op,
+                layout.first_factor_key.as_ref().is_some_and(|k| *k == *kl),
+                "the first-factor batch keys differ from their reported layout"
+            );
+        }
+        return Ok(());
+    }
     if let Some(factor) = plan.first_factor() {
         if let Some((dense_to_sparse, _)) = keys.encapsulation_keys() {
             ensure_encapsulation_key_covers(op, src.k(), dense_to_sparse)?;
@@ -1128,6 +1197,21 @@ where
     })
 }
 
+/// Resolved conjugate-invariant EvalMod key references: either standard degree-`2N` trace/embed
+/// keys or fused pre-weighted degree-`2N` trace/embed keys.
+pub(crate) enum CIKeys<'a, BE: Backend, K: BootstrappingKeys<BE>> {
+    Standard {
+        tensor_key: &'a K::CITensorKey,
+        trace_key: &'a K::TraceKey,
+        embed_key: &'a K::EmbedKey,
+    },
+    Fused {
+        tensor_key: &'a K::CITensorKey,
+        trace: &'a GLWECIWeightedTracePrepared<BE::OwnedBuf, BE>,
+        embed: &'a GLWECIWeightedEmbedPrepared<BE::OwnedBuf, BE>,
+    },
+}
+
 /// Refuses what the query and the body of EvalMod on the conjugate-invariant ring take on trust: a module of another
 /// degree than `2N`, the degree its compilation reads, and absent keys or conversion keys of another shape. Returns
 /// the tensor key of that ring and the conversion keys.
@@ -1135,8 +1219,9 @@ pub(crate) fn check_eval_mod_on_ci<'a, BE, A, K>(
     op: &'static str,
     module: &Module<BE>,
     a: &A,
+    fused: bool,
     keys: &'a K,
-) -> CKKSResult<(&'a K::CITensorKey, &'a K::TraceKey, &'a K::EmbedKey)>
+) -> CKKSResult<CIKeys<'a, BE, K>>
 where
     BE: Backend,
     A: CKKSCtBounds,
@@ -1144,8 +1229,139 @@ where
 {
     ckks_ensure_operand!(op, module.n() == 2 * a.n().as_usize(), "takes a module of degree 2N");
     let tensor_key = required_tensor_key(op, keys.ci_tensor_key())?;
+    if fused {
+        let Some((trace, embed)) = keys.fused_ci_conversion() else {
+            return Err(CKKSCompositionError::InvalidOperand {
+                op,
+                reason: "the keys hold no fused CI conversion keys".into(),
+            }
+            .into());
+        };
+        let n_wide = 2 * a.n().as_usize();
+        let order = 2 * a.n().as_usize() as i64;
+        let expected_galois = [
+            1,
+            galois_at(galois_of_rotation(1), order),
+            galois_at(galois_of_rotation(-1), order),
+        ];
+        ckks_ensure_operand!(
+            op,
+            trace.layout().galois_elements == expected_galois,
+            "fused CI trace keys do not match the expected final-butterfly Galois elements"
+        );
+        validate_gadget_key("fused trace key", &trace.layout().key_layout, n_wide, a.base2k(), 0).map_err(|error| {
+            CKKSCompositionError::InvalidOperand {
+                op,
+                reason: error.to_string(),
+            }
+        })?;
+        validate_gadget_key("fused embed key", &embed.layout().key_layout, n_wide, a.base2k(), 0).map_err(|error| {
+            CKKSCompositionError::InvalidOperand {
+                op,
+                reason: error.to_string(),
+            }
+        })?;
+        return Ok(CIKeys::Fused {
+            tensor_key,
+            trace,
+            embed,
+        });
+    }
     let (trace_key, embed_key) = check_conversion_key_shapes(op, a, keys)?;
-    Ok((tensor_key, trace_key, embed_key))
+    Ok(CIKeys::Standard {
+        tensor_key,
+        trace_key,
+        embed_key,
+    })
+}
+
+/// Refuses fused CI conversion keys narrower than the ciphertexts they switch or whose storage
+/// cannot hold the accumulated output limbs.
+pub(crate) fn check_fused_ci_conversion_widths<BE: Backend>(
+    op: &'static str,
+    trace_in_k: usize,
+    trace_out_k: usize,
+    embed_in_k: usize,
+    embed_out_k: usize,
+    trace: &GLWECIWeightedTracePrepared<BE::OwnedBuf, BE>,
+    embed: &GLWECIWeightedEmbedPrepared<BE::OwnedBuf, BE>,
+) -> CKKSResult<()> {
+    for (name, kl, in_k, out_k) in [
+        ("fused trace key", &trace.layout().key_layout, trace_in_k, trace_out_k),
+        ("fused embed key", &embed.layout().key_layout, embed_in_k, embed_out_k),
+    ] {
+        let base2k = kl.base2k().as_usize();
+        let covered = kl.gglwe_layout().max_input_k().as_usize();
+        ckks_ensure_operand!(
+            op,
+            in_k <= covered,
+            "{name} covers inputs of {covered} bits, asked for {in_k}"
+        );
+        let in_limbs = in_k.div_ceil(base2k);
+        let out_limbs = ci_weighted_acc_limbs(in_limbs, out_k, kl);
+        let dsize = kl.dsize().as_usize();
+        ckks_ensure_operand!(
+            op,
+            out_limbs + dsize - 1 <= kl.size(),
+            "{name} stores {} limbs, but {out_limbs} output limbs + {} guard limbs exceed it",
+            kl.size(),
+            dsize - 1
+        );
+    }
+    Ok(())
+}
+
+/// Refuses missing or mismatched direct SlotsToCoeffs stage keys before running S2C.
+fn check_direct_s2c_stages<BE, F, K>(
+    op: &'static str,
+    a: &CKKSCiphertextOwned<BE>,
+    ctx: &BootstrappingContextPrepared<BE, F>,
+    keys: &K,
+) -> CKKSResult<()>
+where
+    BE: Backend,
+    K: BootstrappingLinearKeys<BE>,
+{
+    let Some(stages) = keys.direct_s2c_stages() else {
+        return Err(CKKSCompositionError::InvalidOperand {
+            op,
+            reason: "the keys hold no direct S2C stage keys".into(),
+        }
+        .into());
+    };
+    let diags = ctx.direct_s2c_diagonals();
+    ckks_ensure_operand!(
+        op,
+        stages.len() == diags.len(),
+        "direct S2C stage key count ({}) does not match compiled diagonals ({})",
+        stages.len(),
+        diags.len()
+    );
+    let widths = ctx.stage_widths().direct_s2c_stage_widths(a.k().as_usize());
+    let base2k = a.base2k().as_usize();
+    for (idx, ((stage, diag), (in_k, out_k))) in stages.iter().zip(diags).zip(widths).enumerate() {
+        let sl = stage.layout();
+        ckks_ensure_operand!(
+            op,
+            sl.n == a.n() && sl.base2k == a.base2k() && sl.rank.as_usize() == 1,
+            "direct S2C stage {idx} layout does not match ciphertext degree/base2k/rank"
+        );
+        ckks_ensure_operand!(
+            op,
+            sl.galois_elements == diag.galois_elements(),
+            "direct S2C stage {idx} Galois elements do not match compiled diagonals"
+        );
+        let need_in = in_k.div_ceil(base2k);
+        let need_out = out_k.div_ceil(base2k);
+        ckks_ensure_operand!(
+            op,
+            sl.input_limbs >= need_in && sl.key_limbs >= need_out,
+            "direct S2C stage {idx} supports ({}, {}) limbs, asked for ({need_in}, {need_out})",
+            sl.input_limbs,
+            sl.key_limbs
+        );
+    }
+    Ok(())
 }
 
 /// Refuses conversion keys of another degree, radix or rank than the ciphertexts they switch,

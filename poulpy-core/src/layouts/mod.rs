@@ -47,8 +47,10 @@
 #[macro_use]
 mod macros;
 
+mod ci_weighted;
 mod diagonal_operand;
 mod diagonals;
+mod direct_linear;
 mod galois;
 mod galois_map;
 mod gglwe;
@@ -66,6 +68,7 @@ mod glwe_tensor;
 mod glwe_tensor_key;
 mod glwe_to_lwe_key;
 mod key_helpers;
+mod keyswitch_batch;
 mod linear_transformation;
 mod lwe;
 mod lwe_matrix;
@@ -94,8 +97,10 @@ pub use self::compressed::{
     GLWETensorKeyCompressed, GLWEToLWEKeyCompressed, LWECompressed, LWECompressedToBackendMut, LWECompressedToBackendRef,
     LWESwitchingKeyCompressed, LWEToGLWEKeyCompressed,
 };
+pub use ci_weighted::*;
 pub use diagonal_operand::*;
 pub use diagonals::*;
+pub use direct_linear::*;
 pub use galois::*;
 pub use galois_map::*;
 pub use gglwe::*;
@@ -113,6 +118,7 @@ pub use glwe_tensor::*;
 pub use glwe_tensor_key::*;
 pub use glwe_to_lwe_key::*;
 pub use key_helpers::*;
+pub use keyswitch_batch::*;
 #[cfg(test)]
 pub(crate) use linear_transformation::linear_transformation_plan;
 pub use linear_transformation::*;
